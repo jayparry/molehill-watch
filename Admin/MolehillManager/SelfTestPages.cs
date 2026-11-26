@@ -210,6 +210,51 @@ public static partial class SelfTest
     ///   Which page each node opens. Worth its own section: it is the branch that picks the whole
     ///   screen, and a mutation pass found it had no coverage at all while it lived in the window.
     /// </summary>
+    /// <summary>
+    ///   The tree's clients come from the client list, so a client we are not currently selling
+    ///   anything still has a node. Built from the work alone - which is what it did - they had
+    ///   none, so there was nowhere to put a new client and nowhere to send you after creating one.
+    /// </summary>
+    private static void CheckClientsInTheTree()
+    {
+        var clients = new DataTable();
+        clients.Columns.Add("Client");
+        foreach (var name in new[] { "Acme Ltd", "Quietly Ltd", "Zenith plc" }) clients.Rows.Add(name);
+
+        var tree = Nav.Build(clients, SomeWork());
+        var nodes = Nav.Find(tree, NavKind.Clients)!.Children;
+        var names = nodes.Select(n => n.Label).ToList();
+
+        Check("a client with no work at all is in the tree",
+            names.Contains("Quietly Ltd"), string.Join(", ", names));
+        Check("and has no work hanging under them",
+            nodes.First(n => n.Label == "Quietly Ltd").Children.Count == 0);
+        Check("a client with work still has it underneath",
+            nodes.First(n => n.Label == "Acme Ltd").Children.Count > 0,
+            $"{nodes.First(n => n.Label == "Acme Ltd").Children.Count} under Acme Ltd");
+        Check("and the clients are in the order a person would look for a name",
+            names.SequenceEqual(names.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)),
+            string.Join(", ", names));
+
+        // two queries that disagree must not lose anybody: the work list is the authority on work
+        var onlyWork = Nav.Find(Nav.Build(new DataTable(), SomeWork()), NavKind.Clients)!.Children;
+        Check("work whose client is missing from the client list keeps its node",
+            onlyWork.Any(n => n.Label == "Acme Ltd") && onlyWork.All(n => n.Children.Count > 0),
+            string.Join(", ", onlyWork.Select(n => n.Label)));
+        Check("and a client listed twice is one node",
+            Nav.Find(Nav.Build(Twice("Acme Ltd"), SomeWork()), NavKind.Clients)!.Children
+                .Count(n => n.Label == "Acme Ltd") == 1);
+    }
+
+    private static DataTable Twice(string name)
+    {
+        var t = new DataTable();
+        t.Columns.Add("Client");
+        t.Rows.Add(name);
+        t.Rows.Add(name);
+        return t;
+    }
+
     private static void CheckWhatOpens()
     {
         var tree = Nav.Build(SomeWork());
@@ -218,7 +263,14 @@ public static partial class SelfTest
 
         Check("Today opens Today", For(NavKind.Today) == Opens.Today);
         Check("Clients opens the client list", For(NavKind.Clients) == Opens.Clients);
-        Check("and so does one client", For(NavKind.Client, "Acme Ltd") == Opens.Clients);
+        // A client opens the CLIENT's page, not the work list with their row picked out. That was
+        // the whole flaw in the old flow: selecting a client we were selling nothing did nothing,
+        // and that client - the one being quoted - is why the node is there at all.
+        Check("one client opens their own page", For(NavKind.Client, "Acme Ltd") == Opens.Client,
+            For(NavKind.Client, "Acme Ltd").ToString());
+        Check("and a client node with no name behind it has no page to open",
+            Nav.Opening(new NavNode(NavKind.Client, "Acme Ltd")) == Opens.NotBuilt,
+            Nav.Opening(new NavNode(NavKind.Client, "Acme Ltd")).ToString());
         Check("Settings opens the settings", For(NavKind.Settings) == Opens.Settings);
 
         Check("a support agreement opens the agreement page",
@@ -591,9 +643,23 @@ public static partial class SelfTest
         // A mutation pass found this the only new rule with nothing watching it.
         var windowSource = RepoFile("Gui/MhWindow.cs");
         if (windowSource == null) Console.WriteLine("SKIP  what the window quotes against (no source beside the exe)");
-        else Check("and the quote is run against the client, never the engagement reference",
-            windowSource.Contains("case \"engagement-quote\": Form(AdminForms.AddQuote(_db, clientName));"),
-            "the engagement-quote case in the window does not pass clientName");
+        else
+        {
+            Check("and the quote is run against the client, never the engagement reference",
+                windowSource.Contains("case \"engagement-quote\": Form(AdminForms.AddQuote(_db, clientName));"),
+                "the engagement-quote case in the window does not pass clientName");
+            // Creating a client SELECTS them, which is what replaced the "what are they for?" box.
+            // It needs a window and a dialog to run, so the wiring is checked here instead - and
+            // without this, dropping the navigation and going back to a modal breaks nothing.
+            Check("creating a client goes to the client's own page",
+                windowSource.Contains("_shell.Go(NavKind.Client, client);"),
+                "NewClient in the window does not navigate to the new client");
+            // on the call, not on the prose: the comment above NewClient quotes the old wording to
+            // say what it replaced, and an assertion on those words matches the explanation itself
+            Check("and no longer asks what they are for in a box",
+                !windowSource.Contains("Dialogs.Ask(this, \"New client\""),
+                "the window still asks what a new client is for in a modal");
+        }
     }
 
 

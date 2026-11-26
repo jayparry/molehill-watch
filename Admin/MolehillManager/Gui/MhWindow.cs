@@ -229,7 +229,7 @@ internal sealed class MhWindow : Window
         Reload();
     }
 
-    private void Reload() => _shell.Load(Nav.Build(Queries.Engagements(_db, _showEnded)));
+    private void Reload() => _shell.Load(Nav.Build(Queries.Clients(_db), Queries.Engagements(_db, _showEnded)));
 
     /// <summary>
     ///   Which page to build. The choosing is <see cref="Nav.Opening"/>, where it can be asserted
@@ -239,6 +239,7 @@ internal sealed class MhWindow : Window
     {
         Opens.Today => Today(),
         Opens.Clients => Clients(node),
+        Opens.Client => ClientFor(node.Key!),
         Opens.Settings => Settings(),
         Opens.Agreement => AgreementFor(node.Key!),
         Opens.Engagement => EngagementFor(node.Key!),
@@ -616,16 +617,36 @@ internal sealed class MhWindow : Window
     private IShellPage Clients(NavNode node)
     {
         var work = Queries.Engagements(_db, _showEnded);
-        var page = new ClientsPage(work, _showEnded, ShowEnded, (kind, key) => _shell.Go(kind, key),
+        return new ClientsPage(work, _showEnded, ShowEnded, (kind, key) => _shell.Go(kind, key),
             new Dictionary<string, Action>
             {
-                ["client-new"] = NewClient,
-                ["quote-new"] = () => Form(AdminForms.AddQuote(_db)),
-                ["agreement-new"] = () => Form(AdminForms.NewAgreement(_db)),
-                ["engagement-new"] = () => Form(AdminForms.NewEngagement(_db, node.Kind == NavKind.Client ? node.Key : null))
+                ["client-new"] = NewClient
             });
-        if (node.Kind == NavKind.Client && node.Key != null) page.Work.Select("Client", node.Key);
-        return page;
+    }
+
+    /// <summary>
+    ///   One client's page. The work here is theirs alone, filtered from the same list the tree is
+    ///   built from rather than fetched again, so the page and the node above it cannot disagree
+    ///   about what a client has.
+    /// </summary>
+    private IShellPage ClientFor(string client)
+    {
+        var work = Queries.WorkFor(Queries.Engagements(_db, _showEnded), client);
+
+        var clients = Queries.Clients(_db);
+        var details = clients.Rows.Cast<DataRow>()
+            .FirstOrDefault(r => string.Equals(r["Client"] as string, client, StringComparison.CurrentCultureIgnoreCase));
+
+        return new ClientPage(client, details, work, Queries.Quotes(_db, client, openOnly: true),
+            (kind, key) => _shell.Go(kind, key),
+            new Dictionary<string, Action>
+            {
+                ["agreement-new"] = () => Form(AdminForms.NewAgreement(_db)),
+                ["engagement-new"] = () => Form(AdminForms.NewEngagement(_db, client)),
+                ["quote-new"] = () => Form(AdminForms.AddQuote(_db, client)),
+                ["client-rates"] = () => Form(AdminForms.ClientRates(_db, client)),
+                ["client-new"] = NewClient
+            });
     }
 
     private void ShowEnded(bool ended)
@@ -644,26 +665,23 @@ internal sealed class MhWindow : Window
     }
 
     /// <summary>
-    ///   A client on their own has no agreement and no engagement, so no row in the list and no node
-    ///   in the tree: there is nowhere to send you afterwards. What they are for is the next thing
-    ///   you want, so it is offered rather than left to be found. The follow-on forms ask which
-    ///   client, and the one just created is in their list.
+    ///   A new client now has a node and a page of their own, so creating one SELECTS them and the
+    ///   choice of what they are for is on the page, where it can be returned to. It used to be a
+    ///   box asking "what are they for?" straight after the form - which was the only chance you
+    ///   got, because a client with no work had nowhere in the tree to be found again.
     /// </summary>
     private void NewClient()
     {
         var result = Dialogs.Form(this, AdminForms.NewClient(_db));
         if (result == null) return;
         Reload();
-        Dialogs.Read(this, "New client", new ResultView(result));
         var client = AdminForms.CreatedClientName(result);
-        if (client == null) return;
-        switch (Dialogs.Ask(this, "New client", $"{client} created, with nothing agreed. What are they for?",
-                    "Molehill Watch", "Project", "Quote", "Later"))
+        if (client == null)
         {
-            case 0: Form(AdminForms.NewAgreement(_db)); break;
-            case 1: Form(AdminForms.NewEngagement(_db, client)); break;
-            case 2: Form(AdminForms.AddQuote(_db, client)); break;
+            Dialogs.Read(this, "New client", new ResultView(result));
+            return;
         }
+        _shell.Go(NavKind.Client, client);
     }
 
     private void SaveDashboard() =>

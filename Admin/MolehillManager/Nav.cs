@@ -30,7 +30,7 @@ public sealed record NavNode(NavKind Kind, string Label, string? Key = null)
 ///   node opens two different pages: a support agreement and a piece of consultancy work are both
 ///   engagements in the tree and share nothing but a client.
 /// </summary>
-public enum Opens { Today, Clients, Agreement, Engagement, Tickets, Billing, Settings, NotBuilt }
+public enum Opens { Today, Clients, Client, Agreement, Engagement, Tickets, Billing, Settings, NotBuilt }
 
 public static class Nav
 {
@@ -46,7 +46,11 @@ public static class Nav
     public static Opens Opening(NavNode node) => node.Kind switch
     {
         NavKind.Today => Opens.Today,
-        NavKind.Clients or NavKind.Client => Opens.Clients,
+        NavKind.Clients => Opens.Clients,
+        // A client opens the client's own page. It used to open the work list with their row picked
+        // out, which meant selecting a client whose work did not exist yet did nothing at all - and
+        // that client, the one being quoted, is the whole reason the node is there.
+        NavKind.Client when node.Key != null => Opens.Client,
         NavKind.Tickets => Opens.Tickets,
         NavKind.Billing => Opens.Billing,
         NavKind.Settings => Opens.Settings,
@@ -62,31 +66,53 @@ public static class Nav
     ///   and is navigable before any data arrives - and when there is no data at all, which is what
     ///   a brand new database looks like.
     /// </summary>
-    public static IReadOnlyList<NavNode> Build(DataTable? engagements) => new[]
+    /// <summary>
+    ///   The tree from the work alone, where the clients are not to hand. Every client who has work
+    ///   still gets a node - that is the fallback in <see cref="Clients"/> - so this is the tree as
+    ///   it was before clients were a list of their own, minus the clients we are selling nothing.
+    /// </summary>
+    public static IReadOnlyList<NavNode> Build(DataTable? engagements) => Build(null, engagements);
+
+    public static IReadOnlyList<NavNode> Build(DataTable? clients, DataTable? engagements) => new[]
     {
         new NavNode(NavKind.Today, "Today"),
-        new NavNode(NavKind.Clients, "Clients") { Children = Clients(engagements) },
+        new NavNode(NavKind.Clients, "Clients") { Children = Clients(clients, engagements) },
         new NavNode(NavKind.Tickets, "Tickets"),
         new NavNode(NavKind.Billing, "Billing"),
         new NavNode(NavKind.Settings, "Settings")
     };
 
-    private static IReadOnlyList<NavNode> Clients(DataTable? engagements)
+    /// <summary>
+    ///   The client nodes come from the CLIENTS table and the work hangs underneath. Built from the
+    ///   engagements alone - which is what it did - a client we are not currently selling anything
+    ///   has no node, so there is nowhere to put them and nowhere to send you after creating one.
+    ///   Work whose client is somehow not in the client list still gets a node, so nothing can
+    ///   disappear from the tree because two queries disagree.
+    /// </summary>
+    private static IReadOnlyList<NavNode> Clients(DataTable? clients, DataTable? engagements)
     {
-        if (engagements == null || !engagements.Columns.Contains("Client") || !engagements.Columns.Contains("Ref"))
-            return Array.Empty<NavNode>();
+        var work = engagements != null && engagements.Columns.Contains("Client") && engagements.Columns.Contains("Ref")
+            ? engagements.Rows.Cast<DataRow>().GroupBy(r => Text(r, "Client") ?? "")
+                .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.CurrentCultureIgnoreCase)
+            : new Dictionary<string, List<DataRow>>(StringComparer.CurrentCultureIgnoreCase);
 
-        // one line per client however many engagements they have, and in the order a person would
-        // look for a name rather than the order the query happened to return
-        return engagements.Rows.Cast<DataRow>()
-            .GroupBy(r => Text(r, "Client") ?? "")
-            .OrderBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase)
-            .Select(g => new NavNode(NavKind.Client, g.Key, g.Key)
+        var named = clients != null && clients.Columns.Contains("Client")
+            ? clients.Rows.Cast<DataRow>().Select(r => Text(r, "Client") ?? "")
+            : Enumerable.Empty<string>();
+
+        // in the order a person would look for a name, not the order a query happened to return
+        return named.Concat(work.Keys)
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.CurrentCultureIgnoreCase)
+            .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)
+            .Select(name => new NavNode(NavKind.Client, name, name)
             {
-                Children = g.Select(r => new NavNode(NavKind.Engagement, EngagementLabel(r), Text(r, "Ref"))
-                {
-                    EngagementType = Text(r, "_EngagementType")
-                }).ToList()
+                Children = work.TryGetValue(name, out var rows)
+                    ? rows.Select(r => new NavNode(NavKind.Engagement, EngagementLabel(r), Text(r, "Ref"))
+                      {
+                          EngagementType = Text(r, "_EngagementType")
+                      }).ToList()
+                    : Array.Empty<NavNode>()
             })
             .ToList();
     }

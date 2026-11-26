@@ -78,6 +78,54 @@ public static class Queries
             money.Rows.Count > 0 ? money.Rows[0] : null);
     }
 
+    /// <summary>
+    ///   Every client, whether or not we are selling them anything. This is the list the tree is
+    ///   built from, and the reason it exists: the work list is FROM dbo.Engagement, so a client with
+    ///   no agreement and no engagement had no row and no node, which is exactly the client you have
+    ///   just created and want to quote.
+    /// </summary>
+    public static DataTable Clients(AdminDb db) => db.Query("""
+        DECLARE @Today date = CAST(dbo.fn_UkNow() AS date);
+        SELECT c.ClientName AS Client,
+               Agreements = (SELECT COUNT(*) FROM dbo.Agreement a
+                             WHERE a.ClientId = c.ClientId AND (a.EndDate IS NULL OR a.EndDate >= @Today)),
+               Projects   = (SELECT COUNT(*) FROM dbo.Engagement e
+                             WHERE e.ClientId = c.ClientId AND e.EngagementType = 'Consultancy'
+                               AND e.Status IN ('Active', 'OnHold')),
+               Quotes     = (SELECT COUNT(*) FROM dbo.Quote q
+                             WHERE q.ClientId = c.ClientId AND q.Status IN ('Draft', 'Sent')),
+               Monthly    = NULLIF(ISNULL((SELECT SUM(f.MonthlyFee)
+                                           FROM dbo.Agreement a
+                                           CROSS APPLY dbo.fn_AgreementFees(a.AgreementId,
+                                                CASE WHEN a.StartDate > @Today THEN a.StartDate ELSE @Today END) f
+                                           WHERE a.ClientId = c.ClientId
+                                             AND (a.EndDate IS NULL OR a.EndDate >= @Today)), 0), 0),
+               Rates      = CASE WHEN COALESCE(c.DayRate, c.HourlyRate, c.BusinessHoursRate, c.OutOfHoursRate) IS NULL
+                                 THEN NULL ELSE N'own rates' END,
+               c.Address,
+               _ClientId  = c.ClientId
+        FROM dbo.Client c
+        ORDER BY c.ClientName;
+        """);
+
+    /// <summary>
+    ///   One client's rows out of the work list. A filter, not a query: the client's page and the
+    ///   node above it must agree about what a client has, so both come from the one table rather
+    ///   than from two trips to the database that could disagree.
+    ///
+    ///   Here rather than in the window because the window needs a message loop to reach, and this
+    ///   is the rule that decides whose work appears on whose page.
+    /// </summary>
+    public static DataTable WorkFor(DataTable all, string client)
+    {
+        var mine = all.Clone();
+        if (!all.Columns.Contains("Client")) return mine;
+        foreach (var row in all.Rows.Cast<DataRow>()
+                     .Where(r => string.Equals(r["Client"] as string, client, StringComparison.CurrentCultureIgnoreCase)))
+            mine.ImportRow(row);
+        return mine;
+    }
+
     public static List<string> ClientNames(AdminDb db) =>
         db.Query("SELECT ClientName FROM dbo.Client ORDER BY ClientName;").Rows.Cast<DataRow>().Select(r => (string)r[0]).ToList();
 

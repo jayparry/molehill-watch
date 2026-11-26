@@ -1938,6 +1938,56 @@ public static partial class SelfTest
                            ("@n", name)),
             t => t.Rows[0].ItemArray.All(v => v is DBNull) ? null : "a client rate is still set");
 
+        // The form for it. usp_Client_SetRates existed from the moment rates became per-client and
+        // neither front end reached it, so a discount could only be given by hand in the table.
+        Step("the rates form sets a client rate, and leaves the others alone",
+            () =>
+            {
+                Submit(AdminForms.ClientRates(db, name), ("DayRate", "360"));
+                return db.Query("SELECT DayRate, HourlyRate, BusinessHoursRate, OutOfHoursRate FROM dbo.Client WHERE ClientName = @n",
+                                ("@n", name));
+            },
+            t => (decimal?)(t.Rows[0]["DayRate"] as decimal?) == 360m
+                 && t.Rows[0]["HourlyRate"] is DBNull && t.Rows[0]["BusinessHoursRate"] is DBNull
+                 ? null : string.Join("/", t.Rows[0].ItemArray.Select(v => v is DBNull ? "-" : v.ToString())));
+
+        // A blank box means "leave it", so clearing has to be asked for outright - otherwise the
+        // form could never put a client back on the house rate at all.
+        Step("and blank leaves a rate alone until clearing is asked for",
+            () =>
+            {
+                decimal? Day() => db.Query("SELECT DayRate FROM dbo.Client WHERE ClientName = @n", ("@n", name))
+                                    .Rows[0]["DayRate"] as decimal?;
+                // emptied by hand, clearing not asked for: the 360 has to survive. The form fills
+                // each box with the rate in force, so the blank must be passed outright - submitting
+                // "nothing" sends those defaults straight back and proves none of this.
+                Submit(AdminForms.ClientRates(db, name), ("DayRate", ""), ("HourlyRate", ""),
+                       ("BusinessHoursRate", ""), ("OutOfHoursRate", ""));
+                var kept = Day();
+                Submit(AdminForms.ClientRates(db, name), ("DayRate", ""), ("Clear", "1"));
+                var cleared = Day();
+                return $"{(kept.HasValue ? kept.Value.ToString("0.##") : "-")}/{(cleared.HasValue ? "set" : "-")}";
+            },
+            s2 => (string)s2! == "360/-" ? null
+                  : $"kept/cleared was {s2}; wanted the 360 to survive a blank box and go on asking");
+
+        // The list the tree is built from. The work list is FROM dbo.Engagement, so this is the only
+        // query that can see a client we are selling nothing - the one being quoted.
+        Step("every client is in the client list, including one with nothing on", () =>
+            {
+                var fresh = $"Nothing Doing {stamp}";
+                db.Proc("dbo.usp_Client_Add", ("@ClientName", fresh));
+                var t = Queries.Clients(db);
+                var rows = t.Rows.Cast<DataRow>().ToList();
+                var mine = rows.FirstOrDefault(r => (string)r["Client"] == name);
+                var bare = rows.FirstOrDefault(r => (string)r["Client"] == fresh);
+                if (mine == null || bare == null) return $"{rows.Count} clients, missing one of them";
+                return $"{(int)mine["Agreements"]}/{(mine["Monthly"] is DBNull ? "-" : "fee")}/"
+                     + $"{(int)bare["Agreements"]}/{(bare["Monthly"] is DBNull ? "-" : "fee")}/{(int)bare["Quotes"]}";
+            },
+            s2 => (string)s2! == "1/fee/0/-/0" ? null
+                  : $"got {s2}; wanted the suite's client with an agreement and a fee, and a bare client with neither");
+
         Step("three hours bills as half a day; two plus three on one day bills as a whole one", () => Queries.ConsultancyWork(db, conRef),
             t => t.Rows.Count == 3 && t.Rows.Cast<DataRow>().Sum(r => (decimal)r["Days"]) == 2.5m ? null
                  : string.Join(", ", t.Rows.Cast<DataRow>().Select(r => $"{Output.Format(r["Date"])} {r["Days"]}")));

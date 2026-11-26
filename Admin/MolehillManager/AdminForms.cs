@@ -170,6 +170,43 @@ public static class AdminForms
     ///   bought. The work is added afterwards, by the forms that exist for it - which is also how
     ///   an agreement gets its initial term, a field this form never had.
     /// </summary>
+    /// <summary>
+    ///   What this client pays, where it differs from the house rates. <c>usp_Client_SetRates</c> has
+    ///   existed since the rates were made per-client and nothing in either front end reached it, so
+    ///   a discount could only be given by hand in the table.
+    ///
+    ///   Blank leaves a figure alone; "back to house rates" is what clears one, because a blank box
+    ///   cannot mean both "don't change this" and "remove it".
+    /// </summary>
+    public static FormSpec ClientRates(AdminDb db, string client)
+    {
+        var now = db.Query("SELECT DayRate, HourlyRate, BusinessHoursRate, OutOfHoursRate FROM dbo.Client WHERE ClientName = @n",
+                           ("@n", client));
+        string? Current(string column) =>
+            now.Rows.Count == 1 && now.Rows[0][column] != DBNull.Value
+                ? ((decimal)now.Rows[0][column]).ToString("0.##") : null;
+        return new FormSpec
+        {
+            Title = $"Rates - {client}",
+            Intro = "Blank means the house rate. Work already invoiced never moves; work logged and not yet "
+                  + "invoiced is re-priced, which is the same promise changing an engagement's rate makes.",
+            Fields =
+            {
+                Field.Decimal("DayRate", "Day rate", def: Current("DayRate")),
+                Field.Decimal("HourlyRate", "Hourly rate", def: Current("HourlyRate")),
+                Field.Decimal("BusinessHoursRate", "Support, business hours", def: Current("BusinessHoursRate")),
+                Field.Decimal("OutOfHoursRate", "Support, out of hours", def: Current("OutOfHoursRate")),
+                Field.Bool("Clear", "Back to house rates where left blank", def: false,
+                           help: "otherwise a blank box leaves that rate as it is")
+            },
+            Submit = v => db.Proc("dbo.usp_Client_SetRates",
+                ("@Client", client),
+                ("@DayRate", v.Dec("DayRate")), ("@HourlyRate", v.Dec("HourlyRate")),
+                ("@BusinessHoursRate", v.Dec("BusinessHoursRate")), ("@OutOfHoursRate", v.Dec("OutOfHoursRate")),
+                ("@Clear", v.Bool("Clear")))
+        };
+    }
+
     public static FormSpec NewClient(AdminDb db) => new()
     {
         Title = "New client",

@@ -213,6 +213,8 @@ public static partial class SelfTest
         Section("the password prompt", () => CheckSecret(watcher));
         Section("the Today page", () => CheckToday(watcher));
         Section("the client list", () => CheckClients(watcher));
+        Section("one client's page", () => CheckClientPage(watcher));
+        Section("the clients in the tree", CheckClientsInTheTree);
         Section("what each node opens", CheckWhatOpens);
         Section("the detail rules", CheckDetailRules);
         Section("the agreement page", () => CheckAgreementPage(watcher));
@@ -728,6 +730,126 @@ public static partial class SelfTest
             page.Actions.ById("alert-agreement")?.DisabledReason ?? "(enabled)");
     }
 
+    /// <summary>
+    ///   One client's page: the screen that did not exist, which is why "what are they for?" had to
+    ///   be a box straight after the form. The case that matters is the client with nothing on -
+    ///   the one being quoted - because that is the client the old flow could not show at all.
+    /// </summary>
+    private static void CheckClientPage(BindingWatcher watcher)
+    {
+        var all = SomeWork();
+        // through the real filter, so this asserts the rule and not a table filtered here
+        var acme = Queries.WorkFor(all, "Acme Ltd");
+
+        var details = Details("Acme Ltd", monthly: "350", quotes: 1, rates: "own rates", address: "Leeds");
+        var ran = new List<string>();
+        var went = new List<string>();
+        var handlers = new Dictionary<string, Action>();
+        foreach (var id in new[] { "agreement-new", "engagement-new", "quote-new", "client-rates", "client-new" })
+            handlers[id] = () => ran.Add(id);
+
+        watcher.Clear();
+        ClientPage? page = null;
+        Step("a client's page lays out with no window", () =>
+        {
+            page = new ClientPage("Acme Ltd", details.Rows[0], acme, SomeQuotes(),
+                (kind, key) => went.Add($"{kind}:{key}"), handlers);
+            Layout(page, 1200, 800);
+            return 0;
+        });
+        if (page == null) return;
+        Check("no binding warnings from a client's page", watcher.Lines.Count == 0, string.Join(" | ", watcher.Lines.Take(2)));
+
+        Check("their work is on it and nobody else's",
+            page.Work.Table!.Rows.Count == 2
+            && page.Work.Table.Rows.Cast<DataRow>().All(r => (string)r["Client"] == "Acme Ltd"),
+            $"{page.Work.Table.Rows.Count} rows of {all.Rows.Count}");
+        // the filter on its own: five pieces of work across three clients, and the page of one of
+        // them must not show the other four. Done inside the window this was unreachable, and the
+        // assertion above was handed a table someone had already filtered.
+        Check("the filter picks one client's work out of everybody's",
+            Queries.WorkFor(all, "Zeta Ltd").Rows.Count == 3
+            && Queries.WorkFor(all, "Acme Ltd").Rows.Count == 2
+            && Queries.WorkFor(all, "Nobody Ltd").Rows.Count == 0,
+            $"Zeta {Queries.WorkFor(all, "Zeta Ltd").Rows.Count}, Acme {Queries.WorkFor(all, "Acme Ltd").Rows.Count}");
+        Check("and does not care how the name is capitalised",
+            Queries.WorkFor(all, "acme ltd").Rows.Count == 2,
+            $"{Queries.WorkFor(all, "acme ltd").Rows.Count} rows for \"acme ltd\"");
+        Check("and so are their quotes", page.Quotes.Table!.Rows.Count == 1);
+        Check("the line above says what they are worth and what is outstanding",
+            page.Summary.Contains("350") && page.Summary.Contains("2 piece(s) of work")
+            && page.Summary.Contains("1 open quote(s)") && page.Summary.Contains("on rates of their own"),
+            page.Summary);
+
+        // the four things a client can be for, which is what the old box asked in a modal
+        Check("it offers what the client can be for, not what the work can be",
+            page.Actions.ById("agreement-new")?.Enabled == true
+            && page.Actions.ById("engagement-new")?.Enabled == true
+            && page.Actions.ById("quote-new")?.Enabled == true
+            && page.Actions.ById("client-rates")?.Enabled == true,
+            string.Join(", ", page.Actions.Actions.Select(a => a.Id)));
+        Check("and is titled with the client, so the scope of those buttons is plain",
+            page.Actions.Title == "Acme Ltd", page.Actions.Title);
+        Check("opening their work goes to the piece selected",
+            Run(page, went, () => { page.Work.Select("Ref", "C-0012"); page.Open(); }) == "Engagement:C-0012",
+            string.Join(", ", went));
+
+        // The client with nothing on. A quote needs only the client, so it has to be startable here,
+        // and there must be no empty grid implying something has gone missing.
+        var fresh = new ClientPage("Quietly Ltd", Details("Quietly Ltd").Rows[0], all.Clone(),
+            SomeQuotes().Clone(), (_, _) => { }, handlers);
+        Layout(fresh, 1000);
+        Check("a client with nothing on still has a page",
+            fresh.Summary.Contains("Nothing agreed"), fresh.Summary);
+        Check("and a quote is startable on it, needing only the client",
+            fresh.Actions.ById("quote-new")?.Enabled == true,
+            string.Join(", ", fresh.Actions.Actions.Select(a => a.Id)));
+        Check("while opening work they do not have says so rather than being offered",
+            fresh.Actions.ById("client-work")?.Enabled == false
+            && fresh.Actions.ById("client-work")?.DisabledReason?.Contains("nothing on") == true,
+            fresh.Actions.ById("client-work")?.DisabledReason ?? "(enabled)");
+
+        Layout(page, 1200, 800);
+        NothingAdrift(page, "a client's page");
+        NothingAdrift(fresh, "a new client's page");
+        Shot(page, "3b-client");
+    }
+
+    /// <summary>One row of what <see cref="Queries.Clients"/> returns.</summary>
+    private static DataTable Details(string client, string? monthly = null, int quotes = 0,
+        string? rates = null, string? address = null)
+    {
+        var t = new DataTable();
+        t.Columns.Add("Client", typeof(string));
+        t.Columns.Add("Agreements", typeof(int));
+        t.Columns.Add("Projects", typeof(int));
+        t.Columns.Add("Quotes", typeof(int));
+        t.Columns.Add("Monthly", typeof(decimal));
+        t.Columns.Add("Rates", typeof(string));
+        t.Columns.Add("Address", typeof(string));
+        t.Rows.Add(client, 0, 0, quotes,
+            monthly == null ? DBNull.Value : decimal.Parse(monthly),
+            rates ?? (object)DBNull.Value, address ?? (object)DBNull.Value);
+        return t;
+    }
+
+    private static DataTable SomeQuotes()
+    {
+        var t = new DataTable();
+        foreach (var c in new[] { "Quote", "Title", "Status", "Price", "Valid until" })
+            t.Columns.Add(c, typeof(string));
+        t.Rows.Add("MQ-0001", "Server health check and performance review", "Draft", "£1,250", null);
+        return t;
+    }
+
+    /// <summary>Runs something that navigates and returns where it went, for one-line assertions.</summary>
+    private static string Run(ClientPage page, List<string> went, Action act)
+    {
+        went.Clear();
+        act();
+        return went.Count == 1 ? went[0] : string.Join(", ", went);
+    }
+
     private static void CheckClients(BindingWatcher watcher)
     {
         var work = SomeWork();
@@ -759,14 +881,17 @@ public static partial class SelfTest
         var empty = new ClientsPage(work.Clone(), false, _ => { }, (_, _) => { }, handlers);
         Layout(empty, 1000);
         Check("an empty list says so, and says where to start",
-            empty.Summary.Contains("No work to show") && empty.Summary.Contains("New client"), empty.Summary);
-        Check("and offers exactly the four ways to start something new",
-            empty.Actions.Actions.Count == 4 && empty.Actions.Available.Count == 4,
+            empty.Summary.Contains("No work to show") && empty.Summary.Contains("client"), empty.Summary);
+        // Three creations in one menu - a client, an agreement and an engagement, two of them
+        // needing a client you may not have - is what made this screen confusing. In the window a
+        // client is a node with a page of their own, so the one thing offered here is the one thing
+        // that comes first.
+        Check("and offers only the one thing that comes first: a new client",
+            empty.Actions.Actions.Count == 1 && empty.Actions.ById("client-new")?.Enabled == true,
             string.Join(", ", empty.Actions.Actions.Select(a => a.Id)));
-        // one of them is a quote, which needs no work to exist - and the client being quoted
-        // usually has neither an agreement nor an engagement, so no row here to select
-        Check("one of them is a quote, startable with nothing selected",
-            empty.Actions.ById("quote-new")?.Enabled == true,
+        Check("the work this list is for is not startable from it",
+            empty.Actions.ById("agreement-new") == null && empty.Actions.ById("engagement-new") == null
+            && empty.Actions.ById("quote-new") == null,
             string.Join(", ", empty.Actions.Actions.Select(a => a.Id)));
         Check("a list with work in it starts on its first row",
             page.Work.SelectedIndex == 0 && page.Summary.Contains("open ticket(s)"), page.Summary);
@@ -781,6 +906,9 @@ public static partial class SelfTest
             page.Actions.ById("agreement-open")?.DisabledReason ?? "(enabled)");
         Check("and the ones it can do are offered",
             page.Actions.ById("client-new")?.Enabled == true && page.Actions.ById("ticket-new")?.Enabled == false);
+        Check("picking a piece of work does not offer to start another one",
+            page.Actions.ById("engagement-new") == null,
+            string.Join(", ", page.Actions.Actions.Select(a => a.Id)));
         Check("the line underneath says what is unusual about the row",
             page.Summary.Contains("2 open ticket(s)") && !page.Summary.Contains("0 onboarding"), page.Summary);
         Layout(page, 1200, 800);

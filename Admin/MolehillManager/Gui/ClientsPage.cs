@@ -107,7 +107,10 @@ internal sealed class ClientsPage : UserControl, IShellPage
             var client = _work.Selected("Client");
             var consultancy = row != null && row.Table.Columns.Contains("_EngagementType")
                 && row["_EngagementType"] as string == "Consultancy";
-            return ActionRules.Clients(reference, client, consultancy).Only(_handlers.Keys, NotYet);
+            // clientsReachable: in the window every client is a node in the tree with a page of
+            // their own, so this list does not carry the creations that belong there
+            return ActionRules.Clients(reference, client, consultancy, clientsReachable: true)
+                .Only(_handlers.Keys, NotYet);
         }
     }
 
@@ -137,8 +140,9 @@ internal sealed class ClientsPage : UserControl, IShellPage
         {
             var count = _work.Table?.Rows.Count ?? 0;
             _summary.Text = count == 0
-                ? "No work to show. Start with \"New client\" below."
-                : $"{count} engagement(s). Pick one to see what can be done with it.";
+                ? "No work to show. Add a client below, then pick them in the tree to say what they are for."
+                : $"{count} engagement(s). Pick one to see what can be done with it, "
+                  + "or pick a client in the tree to start something new.";
             return;
         }
         var parts = new List<string>();

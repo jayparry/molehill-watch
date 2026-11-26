@@ -118,44 +118,76 @@ public static class ActionRules
     // ---------------------------------------------------------------- the main window
 
     /// <summary>F2 on the Clients tab, and the whole tab's actions when nothing is selected.</summary>
-    public static MhActionSet NewOnClients() => Set("Clients",
-        // A client is a client: adding one says nothing about how we are engaged with them. The
-        // work is a separate step, because at the point of adding a client there often is none -
-        // you are quoting, and a quote needs the client and nothing else.
-        new MhAction("client-new", "New client"),
+    /// <summary>
+    ///   The work list with nothing selected. <paramref name="clientsReachable"/> says whether a
+    ///   client can be picked somewhere else - in the window they are nodes in the tree, each with
+    ///   its own page - and when they can, this list offers only "New client".
+    ///
+    ///   Offering "new client" beside "new agreement" and "new consultancy engagement" is what made
+    ///   the flow confusing: three creations in one menu, two of which need a client you may not
+    ///   have yet, and no way to tell which one comes first. Create the client, then choose on their
+    ///   page what they are for. Where there is nowhere else to pick a client - the terminal's tab
+    ///   is a work list and nothing else - all four stay, because otherwise the work cannot be
+    ///   created at all.
+    /// </summary>
+    public static MhActionSet NewOnClients(bool clientsReachable = false) => clientsReachable
+        ? Set("Clients", new MhAction("client-new", "New client"))
+        : Set("Clients",
+            new MhAction("client-new", "New client"),
+            new MhAction("agreement-new", "New Molehill Watch agreement"),
+            new MhAction("engagement-new", "New consultancy engagement"),
+            new MhAction("quote-new", "Project quote"));
+
+    /// <summary>
+    ///   One client's own page: what we could start selling them, and the client's own details.
+    ///   This is where "what are they for?" belongs - as a page you can come back to rather than a
+    ///   box that appears once after creating them and never again.
+    /// </summary>
+    public static MhActionSet Client(string clientName, bool hasWork) => Set(clientName,
         new MhAction("agreement-new", "New Molehill Watch agreement"),
         new MhAction("engagement-new", "New consultancy engagement"),
-        // Quoting needs no work to exist, so it belongs here as well as on the two pages. The client
-        // being quoted usually has no agreement and no engagement, so no row in this list and no
-        // node in the tree: the form asks who it is for rather than reading the selection.
-        new MhAction("quote-new", "Project quote"));
+        // a quote needs the client and nothing else, which is why it is offered here first of all
+        new MhAction("quote-new", "Project quote"),
+        new MhAction("client-rates", "Rates for this client"),
+        hasWork
+            ? new MhAction("client-work", "Open their work")
+            : MhAction.Off("client-work", "Open their work", $"{clientName} has nothing on yet."),
+        new MhAction("client-new", "New client"));
 
     /// <summary>
     ///   The Clients tab. Support agreements and consultancy work have different actions, and which
     ///   it is comes from the raw EngagementType the query carries - the most load-bearing branch in
     ///   the app, since it also picks the detail pane and the window that opens.
     /// </summary>
-    public static MhActionSet Clients(string? agreementRef, string? clientName, bool isConsultancy)
+    public static MhActionSet Clients(string? agreementRef, string? clientName, bool isConsultancy,
+        bool clientsReachable = false)
     {
-        if (agreementRef == null) return NewOnClients();
+        if (agreementRef == null) return NewOnClients(clientsReachable);
         var title = $"{clientName} ({agreementRef})";
         var billing = new MhAction("billing-run", $"Run billing for {agreementRef}");
-        return isConsultancy
+        // Starting new work for the client belongs on the client's page where there is one. Offering
+        // it against a row that is itself a piece of work reads as "another one of these", which is
+        // not what it does.
+        var start = isConsultancy
+            ? new MhAction("engagement-new", "New consultancy engagement")
+            : new MhAction("engagement-new", "New consultancy engagement for this client");
+        var set = isConsultancy
             ? Set(title,
                 new MhAction("engagement-open", "Open it (days worked, invoices, contacts)"),
                 new MhAction("work-log", "Log work"),
                 new MhAction("engagement-edit", "Change it (rate, name, PO, dates)"),
                 new MhAction("engagement-complete", "Finished - invoice what is left"),
                 new MhAction("invoice-new", "New invoice typed by hand"),
-                billing,
-                new MhAction("engagement-new", "New consultancy engagement"))
+                billing)
             : Set(title,
                 new MhAction("agreement-open", "Open the agreement (instances, contacts, onboarding, pre-paid hours...)"),
                 new MhAction("ticket-new", "Open a ticket"),
                 new MhAction("prepaid-sell", "Sell pre-paid hours"),
-                new MhAction("engagement-new", "New consultancy engagement for this client"),
-                billing,
-                new MhAction("client-new", "New client"));
+                billing);
+        // "New client" is the list's own action and does not depend on what is selected, so it is
+        // always last. Starting work for the client is what moves to their page.
+        var newClient = new MhAction("client-new", "New client");
+        return clientsReachable ? set.Add(newClient) : set.Add(start, newClient);
     }
 
     public static MhActionSet TicketsTab(string? ticketRef) => Ticket(ticketRef);
