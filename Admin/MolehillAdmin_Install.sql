@@ -2547,7 +2547,8 @@ CREATE OR ALTER PROCEDURE dbo.usp_Engagement_Add
     @DayRounding    varchar(10)   = NULL,        -- HalfDay (default) | WholeDay | Exact
     @BillingEveryDays int         = NULL,        -- how often it is invoiced; blank = the house default (14)
     @Notes          nvarchar(max) = NULL,
-    @EngagementRef  varchar(30)   = NULL         -- default CON-0001 style
+    @EngagementRef  varchar(30)   = NULL,        -- default CON-0001 style
+    @Service        varchar(30)   = NULL         -- a dbo.Service code; blank = worked out from the billing mode
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -2571,17 +2572,46 @@ BEGIN
     IF @BillingEveryDays IS NOT NULL AND @BillingEveryDays NOT BETWEEN 1 AND 365
     BEGIN RAISERROR(N'@BillingEveryDays must be between 1 and 365 (7 = weekly, 14 = fortnightly, 28 = four-weekly).', 16, 1); RETURN; END
 
-    /* Which service this is. There is no parameter for it yet, so it is derived the way every
-       money site used to derive it - per instance means a health check, anything else is project
-       work. The difference is that the guess is made ONCE, here, and written down; everything
-       downstream reads the row instead of guessing again. A service sold by the instance that is
-       not a health check is therefore still mis-named until this takes a @Service, which is the
-       next change: what it can no longer do is quietly earn health-check credit, because that is
-       now a flag on the service rather than a shape the credit goes looking for. */
-    DECLARE @ServiceId int = (SELECT ServiceId FROM dbo.Service
-                              WHERE ServiceCode = CASE WHEN @BillingMode = 'PerInstance' THEN 'HEALTH_CHECK' ELSE 'PROJECT' END);
+    /* Which service this is - said, now, rather than guessed. Blank still falls back to the old
+       derivation (per instance means a health check, anything else is project work) so that an
+       unmoved form, a scripted call and usp_Quote_Decide all keep working; naming one is how
+       anything else gets sold. */
+    DECLARE @ServiceId int, @ServiceMode varchar(20), @ServiceName nvarchar(200);
+    IF @Service IS NULL
+        SELECT @ServiceId = ServiceId, @ServiceMode = DefaultBillingMode, @ServiceName = Name
+        FROM dbo.Service
+        WHERE ServiceCode = CASE WHEN @BillingMode = 'PerInstance' THEN 'HEALTH_CHECK' ELSE 'PROJECT' END;
+    ELSE
+        SELECT @ServiceId = ServiceId, @ServiceMode = DefaultBillingMode, @ServiceName = Name
+        FROM dbo.Service WHERE ServiceCode = @Service;
+
+    IF @ServiceId IS NULL AND @Service IS NOT NULL
+    BEGIN
+        DECLARE @Known nvarchar(1000) = (SELECT STRING_AGG(ServiceCode, ', ') WITHIN GROUP (ORDER BY SortOrder, ServiceCode)
+                                         FROM dbo.Service WHERE Active = 1);
+        RAISERROR(N'There is no service called "%s". The ones on sale are: %s.', 16, 1, @Service, @Known);
+        RETURN;
+    END
     IF @ServiceId IS NULL
     BEGIN RAISERROR(N'The service catalogue (dbo.Service) is empty, so this work has nothing to be. Re-run the install script.', 16, 1); RETURN; END
+    IF @Service IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.Service WHERE ServiceId = @ServiceId AND Active = 0)
+    BEGIN RAISERROR(N'"%s" is no longer on sale. Work already sold under it is untouched; set Active back to 1 in dbo.Service to sell it again.', 16, 1, @Service); RETURN; END
+
+    /* A service billed by the agreement's monthly cycle cannot be created here, because the thing
+       that invoices it is a billing cycle, and cycles hang off dbo.Agreement. An engagement with
+       that billing mode and no Agreement row is invoiced by NOBODY: the agreement loop drives off
+       the Agreement table so it never sees it, and the consultancy loop only covers DayRate,
+       Hourly, FixedPrice and PerInstance, so it falls straight through in silence. usp_Dashboard
+       raises a priority 1 alert for any that exist; this is what stops another being made.
+
+       It has to be refused here rather than in the form, because this is the chokepoint: the WPF
+       form, the terminal form, usp_Quote_Decide and SSMS all arrive through this one procedure,
+       and usp_Quote_Decide validates nothing itself. */
+    IF @ServiceMode = 'AgreementCycle'
+    BEGIN
+        RAISERROR(N'"%s" is sold on a recurring agreement, which has to exist before the work can: nothing would ever invoice it otherwise. Use usp_Agreement_Create, which makes the agreement and its work together.', 16, 1, @ServiceName);
+        RETURN;
+    END
 
     -- the reference series belongs to the service now, so each one can have its own. Both of
     -- today's consultancy services are seeded with the ConsultancyRefPrefix setting's value, so
@@ -3357,12 +3387,18 @@ BEGIN
     END
 
     DECLARE @ClientName nvarchar(200) = (SELECT ClientName FROM dbo.Client WHERE ClientId = @ClientId);
+    -- The service was chosen when the quote was written, so accepting it asks nothing more. Passed
+    -- through rather than re-derived: the whole point of quoting for a named service is that the
+    -- work it becomes is that service, whatever billing mode the acceptance happens to use.
+    DECLARE @QuoteService varchar(30) = (SELECT s.ServiceCode FROM dbo.Quote q
+                                         JOIN dbo.Service s ON s.ServiceId = q.ServiceId
+                                         WHERE q.QuoteId = @QuoteId);
     -- usp_Engagement_Add returns its reference in a result set, which a procedure calling it
     -- cannot read, so the new row is found by identity instead of by matching on its notes
     DECLARE @HighWater int = ISNULL((SELECT MAX(EngagementId) FROM dbo.Engagement), 0);
     EXEC dbo.usp_Engagement_Add @Client = @ClientName, @Name = @Title, @BillingMode = @BillingMode,
          @FixedPrice = @Price, @StartDate = @StartDate, @EngagementRef = @EngagementRef,
-         @Notes = @Quote;
+         @Notes = @Quote, @Service = @QuoteService;
     DECLARE @EngId int = (SELECT MAX(EngagementId) FROM dbo.Engagement
                           WHERE EngagementId > @HighWater AND ClientId = @ClientId);
     IF @EngId IS NULL

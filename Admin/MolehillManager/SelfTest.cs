@@ -1676,6 +1676,27 @@ public static partial class SelfTest
         ExpectError("and it cannot be answered twice",
             () => db.Proc("dbo.usp_Quote_Decide", ("@Quote", quoteRef), ("@Accepted", false)), "already Accepted");
 
+        /* The service is chosen when the quote is written, so accepting it asks nothing more. Worth
+           a test of its own because it has to be PASSED THROUGH and not worked out again: this
+           quote is for a health check but is accepted at a fixed price, and the derivation would
+           call anything fixed-price project work. There is no field for the service on the quote
+           form yet, so it is set here the way that form will set it. */
+        Step("accepting a quote makes the work the service that was quoted for", () =>
+        {
+            var made = db.Proc("dbo.usp_Quote_Add", ("@Client", name), ("@Title", "Health check, quoted"), ("@Price", 1450m));
+            var qr = (string)made.First!.Rows[0]["QuoteRef"];
+            db.Execute(@"UPDATE q SET q.ServiceId = s.ServiceId FROM dbo.Quote q
+                         CROSS JOIN dbo.Service s
+                         WHERE q.QuoteRef = @q AND s.ServiceCode = 'HEALTH_CHECK'", ("@q", qr));
+            db.Proc("dbo.usp_Quote_Decide", ("@Quote", qr), ("@Accepted", true),
+                    ("@BillingMode", "FixedPrice"), ("@StartDate", DateTime.Today));
+            return (string)db.Scalar(@"SELECT s.ServiceCode FROM dbo.Quote q
+                                       JOIN dbo.Engagement e ON e.EngagementId = q.EngagementId
+                                       JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                                       WHERE q.QuoteRef = @q", ("@q", qr))!;
+        }, r => (string)r! == "HEALTH_CHECK" ? null
+                : $"got {r}; wanted the quote's own service to carry over, not the one a fixed price suggests");
+
         Step("a declined quote records why",
             () =>
             {
@@ -2989,6 +3010,68 @@ public static partial class SelfTest
             }
         }, s2 => (string)s2! is var got2 && got2.StartsWith("HCX/") && got2.Split('/')[1] == got2.Split('/')[2] ? null
                  : $"got {got2}; wanted the new work to take the service's HCX prefix while the house setting stayed put");
+
+        /* The service is said rather than guessed. usp_Engagement_Add is the chokepoint - both
+           forms, usp_Quote_Decide and SSMS all arrive through it - so naming a service, refusing
+           one that does not exist, and refusing one that cannot work are all its job. */
+        var saidRef = $"CSTV-{stamp}";
+        Step("work can be told what it is, instead of having it worked out", () =>
+        {
+            db.Proc("dbo.usp_Engagement_Add", ("@Client", name), ("@Name", "Security review, named outright"),
+                    ("@BillingMode", "PerInstance"), ("@FirstUnitPrice", 900m),
+                    ("@EngagementRef", saidRef), ("@Service", "SECURITY_REVIEW"));
+            return (string)db.Scalar(@"SELECT s.ServiceCode FROM dbo.Engagement e
+                                       JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                                       WHERE e.EngagementRef = @r", ("@r", saidRef))!;
+        }, r => (string)r! == "SECURITY_REVIEW" ? null
+                // the derivation would have called this a health check, because it is per instance
+                : $"got {r}; wanted the service it was told, not the one its billing mode suggests");
+
+        Step("and what it is decides whether it earns credit, so this one does not", () =>
+            db.Proc("dbo.usp_Agreement_HealthCheckCredit", ("@Client", reference)).First!
+              .Rows.Cast<DataRow>().Count(r2 => (string)r2["EngagementRef"] == saidRef),
+            n => n == 0 ? null : $"the credit sees {saidRef}, which is not a health check");
+
+        ExpectError("a service that does not exist is refused, and says what is on sale",
+            () => db.Proc("dbo.usp_Engagement_Add", ("@Client", name), ("@Name", "Something we do not do"),
+                          ("@BillingMode", "DayRate"), ("@DayRate", 500m), ("@Service", "TIME_TRAVEL")),
+            "no service called");
+
+        /* The refusal that matters, and the one the old shape made structurally impossible. A
+           service billed by the agreement's monthly cycle needs the agreement to exist first,
+           because cycles hang off it - so an engagement with that mode and no Agreement row is
+           invoiced by nobody at all, in silence. usp_Dashboard shouts about any that exist; this
+           is what stops another being made. */
+        ExpectError("and work on a recurring agreement cannot be started here at all",
+            () => db.Proc("dbo.usp_Engagement_Add", ("@Client", name), ("@Name", "Support, the wrong way round"),
+                          ("@BillingMode", "FixedPrice"), ("@FixedPrice", 500m), ("@Service", "MOLEHILL_WATCH")),
+            "has to exist before the work can");
+        Step("so nothing was created for it", () =>
+            db.Scalar(@"SELECT COUNT(*) FROM dbo.Engagement
+                        WHERE Name = N'Support, the wrong way round'"),
+            n => (int)n! == 0 ? null : $"{n} created anyway");
+
+        // and a retired service is not sold again, while the work already sold under it stands
+        Step("a retired service cannot be sold, and what was sold under it is untouched", () =>
+        {
+            db.Execute("UPDATE dbo.Service SET Active = 0 WHERE ServiceCode = 'SECURITY_REVIEW'");
+            try
+            {
+                var refused = false;
+                try
+                {
+                    db.Proc("dbo.usp_Engagement_Add", ("@Client", name), ("@Name", "Another security review"),
+                            ("@BillingMode", "PerInstance"), ("@FirstUnitPrice", 900m), ("@Service", "SECURITY_REVIEW"));
+                }
+                catch { refused = true; }
+                var kept = (string)db.Scalar(@"SELECT s.ServiceCode FROM dbo.Engagement e
+                                               JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                                               WHERE e.EngagementRef = @r", ("@r", saidRef))!;
+                return $"{refused}/{kept}";
+            }
+            finally { db.Execute("UPDATE dbo.Service SET Active = 1 WHERE ServiceCode = 'SECURITY_REVIEW'"); }
+        }, r => (string)r! == "True/SECURITY_REVIEW" ? null
+                : $"got {r}; wanted the sale refused and the work already sold left as it was");
 
         /* What a per-instance invoice is MADE OF, for the five shapes it can take. Types and
            amounts, never words - the point is to pin the arithmetic and the line structure now, so
