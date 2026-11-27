@@ -2083,12 +2083,23 @@ public static partial class SelfTest
                 var l = t2.Rows.Cast<DataRow>().ToList();
                 var first = l.FirstOrDefault(r => ((string)r["Description"]).Contains("first SQL Server instance"));
                 var extra = l.FirstOrDefault(r => ((string)r["Description"]).Contains("further instance"));
-                var cap = l.FirstOrDefault(r => (string)r["Type"] == "Adjustment");
+                // 'CapDiscount', not 'Adjustment'. The credit reads a negative adjustment on an
+                // engagement as credit it has already given, which a cap is not: see 2.9.0.
+                var cap = l.FirstOrDefault(r => (string)r["Type"] == "CapDiscount");
                 return first != null && (decimal)first["Amount"] == 1450m
                        && extra != null && (decimal)extra["Qty"] == 9m && (decimal)extra["Amount"] == 3150m
                        && cap != null && (decimal)cap["Amount"] == -1100m
                        ? null : string.Join(" | ", l.Select(r => $"{r["Type"]} {r["Qty"]}x{r["Price"]}={r["Amount"]}"));
             });
+        // The cap is not a line anyone may pick off. The billing run wrote it and it is part of how
+        // the estate was priced, so deleting it would quietly charge the client the uncapped total.
+        // It only became removable at all when it stopped being an 'Adjustment' in 2.9.0, which the
+        // protected list has never covered - so the list and the new type had to move together.
+        ExpectError("and the cap itself cannot be picked off the invoice", () =>
+        {
+            var cap = Queries.InvoiceLines(db, piInvoice).Rows.Cast<DataRow>().First(r => (string)r["Type"] == "CapDiscount");
+            Submit(AdminForms.RemoveInvoiceLine(db, piInvoice, (int)cap["Id"], "the cap"));
+        }, "billing run");
         Step("billing again raises nothing twice", () => Submit(AdminForms.RunBilling(db), ("Client", piChoice)),
             r => r.First is { Rows.Count: 0 } ? null : $"{r.First?.Rows.Count} more invoice(s)");
         ExpectError("a per-instance engagement with no first-instance price is refused", () =>
@@ -2622,6 +2633,83 @@ public static partial class SelfTest
             var tr = (string)t3.First!.Rows[0]["TicketRef"];
             return (string)db.Scalar("SELECT RateType FROM dbo.Ticket WHERE TicketRef = @t", ("@t", tr))!;
         }, s2 => (string)s2! == "Sunday" ? null : $"ticket rate type came back as {s2}");
+
+        /* 2.9.0 S0: a price cap is part of the price, not credit already given.
+
+           The cap discount was written as a negative 'Adjustment' carrying the engagement's id -
+           exactly the shape fn_HealthCheckClawback, usp_Agreement_HealthCheckCredit and
+           usp_Agreement_ApplyHealthCheckCredit all read as "credit already handed over", because
+           that is how the credit itself is written. So a capped health check had its own cap
+           counted against the credit it had earned: the client was under-credited by the size of
+           the discount and the clawback over-stated what was owed back by the same figure.
+
+           Nothing caught it because this fixture did not exist. Every credit test above prices
+           under the cap, so no cap line is ever written; the cap test is a different engagement
+           that credit is never applied to. One health check that is BOTH capped and creditable is
+           the whole premise, and it belongs here, at the end, for the same reason the credit tests
+           say they do: it moves invoice totals. By now the other check's credit is fully allowed,
+           so what is handed over here is this engagement's and nothing else's. */
+        var capRef = $"CSTD-{stamp}";
+        Step("a capped health check is credited its capped fee, not the fee less its own cap", () =>
+        {
+            // one instance at 1,450 with the cap under it: a clean -250, and no dependence on how
+            // many of the agreement's servers are still covered by the time the suite gets here
+            Submit(AdminForms.NewEngagement(db, name), ("ClientName", name), ("Name", "Health check, capped estate"),
+                   ("BillingMode", "Per instance"), ("FirstUnitPrice", "1450"), ("PriceCap", "1200"),
+                   ("StartDate", D(start.AddDays(-20))), ("EngagementRef", capRef));
+            db.Proc("dbo.usp_Engagement_CoverInstance", ("@Engagement", capRef), ("@InstanceName", "ST-SQL01"));
+            Submit(AdminForms.CompleteEngagement(db, capRef), ("CompletedOn", D(start.AddDays(-10))));
+            var choice = Queries.EngagementChoices(db).First(c => Queries.RefFromChoice(c) == capRef);
+            Submit(AdminForms.RunBilling(db), ("Client", choice));
+
+            // what the completion invoice says about the cap
+            var lines = db.Query(@"SELECT l.LineType, l.Amount FROM dbo.InvoiceLine l
+                                   JOIN dbo.Invoice i ON i.InvoiceId = l.InvoiceId AND i.Status <> 'Void'
+                                   WHERE l.EngagementId = (SELECT EngagementId FROM dbo.Engagement WHERE EngagementRef = @r)
+                                   ORDER BY l.InvoiceLineId", ("@r", capRef)).Rows.Cast<DataRow>().ToList();
+            var cap = lines.Where(r => (string)r["LineType"] == "CapDiscount").ToList();
+            var adj = lines.Count(r => (string)r["LineType"] == "Adjustment" && (decimal)r["Amount"] < 0);
+
+            // and what the credit makes of it. AlreadyAllowed is the figure that was wrong: 250.
+            // Read off the procedure, not recomputed here - a first draft of this test wrote the
+            // subquery out again and so asserted its own arithmetic, which the mutation pass caught
+            // by changing the procedure and watching the test carry on passing.
+            var seen = db.Proc("dbo.usp_Agreement_HealthCheckCredit", ("@Client", reference)).First!
+                         .Rows.Cast<DataRow>().Where(r => (string)r["EngagementRef"] == capRef).ToList();
+            if (seen.Count != 1) return $"the credit does not see {capRef} at all";
+            var row = seen[0];
+
+            // What the clawback believes it has handed over, as a figure and not as a change in one.
+            // A first draft compared the before and after and the mutation pass walked straight
+            // through it: the cap line is already there before the credit is applied, so counting
+            // it inflates both ends equally and the difference comes out right anyway. By here
+            // exactly 2,150 has been allowed, to the other health check, so that is the number.
+            decimal Clawed() => (decimal)db.Scalar(@"SELECT k.CreditGiven FROM dbo.Agreement a
+                                                     CROSS APPLY dbo.fn_HealthCheckClawback(a.AgreementId, CAST(@w AS date)) k
+                                                     WHERE a.AgreementRef = @r", ("@r", reference), ("@w", DateTime.Today))!;
+            var clawedBefore = Clawed();
+
+            // against an invoice larger than the credit, so what is handed over is the whole of it
+            // or it is short by the cap and nothing else
+            var engId = (int)db.Scalar("SELECT EngagementId FROM dbo.Agreement WHERE AgreementRef = @r", ("@r", reference))!;
+            var id = (int)db.Scalar(@"DECLARE @id int;
+                                      EXEC dbo.usp_Invoice_New @EngagementId = @e, @InvoiceDate = @d, @InvoiceId = @id OUTPUT;
+                                      SELECT @id;", ("@e", engId), ("@d", DateTime.Today))!;
+            var no = (string)db.Scalar("SELECT InvoiceNo FROM dbo.Invoice WHERE InvoiceId = @i", ("@i", id))!;
+            db.Proc("dbo.usp_Invoice_AddLine", ("@InvoiceNo", no), ("@Description", "Monthly fee"),
+                    ("@Quantity", 1m), ("@UnitPrice", 1500m));
+            db.Proc("dbo.usp_Agreement_ApplyHealthCheckCredit", ("@Client", reference), ("@InvoiceNo", no));
+            var given = (decimal)db.Scalar(@"SELECT ISNULL(-SUM(l.Amount), 0) FROM dbo.InvoiceLine l
+                                             WHERE l.InvoiceId = @i AND l.LineType = 'Adjustment' AND l.Amount < 0
+                                               AND l.EngagementId = (SELECT EngagementId FROM dbo.Engagement WHERE EngagementRef = @r)",
+                                           ("@i", id), ("@r", capRef))!;
+            return $"{cap.Count}/{(cap.Count == 1 ? cap[0]["Amount"].ToString() : "none")}/{adj}/"
+                 + $"{row["Fee"]}/{row["Credit"]}/{row["Qualifies"]}/{row["AlreadyAllowed"]}/{given}/"
+                 + $"{clawedBefore}/{Clawed()}";
+        }, s2 => (string)s2! == "1/-250.00/0/1200.00/1200.00/Yes/0.00/1200.00/2150.00/3350.00" ? null
+                 : $"got {s2}; wanted one CapDiscount line of -250.00 and no negative adjustment, a capped fee "
+                 + "and credit of 1,200.00 with nothing already allowed, the whole 1,200.00 handed over, and a "
+                 + "clawback of 2,150.00 before it and 3,350.00 after - never 2,400.00, which is the cap counted in");
 
         Console.WriteLine();
         Console.WriteLine(Detail.AgreementSummary(db, reference, includeInstances: true));

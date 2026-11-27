@@ -1,7 +1,7 @@
-/*
+﻿/*
 ===============================================================================
  Molehill Watch - SQL Server Support Package
- Molehill Admin: clients, engagements, tickets, time and billing  Version 2.8.0
+ Molehill Admin: clients, engagements, tickets, time and billing  Version 2.9.0
  Molehill Data Services  -  jay@jayparry.co.uk  -  molehilldataservices.com
 -------------------------------------------------------------------------------
  Runs on YOUR OWN SQL Server (Express is fine), not on client servers.
@@ -351,7 +351,7 @@ IF OBJECT_ID(N'dbo.InvoiceLine') IS NULL
 CREATE TABLE dbo.InvoiceLine (
     InvoiceLineId  int IDENTITY(1,1) CONSTRAINT PK_InvoiceLine PRIMARY KEY,
     InvoiceId      int           NOT NULL CONSTRAINT FK_InvoiceLine_Invoice REFERENCES dbo.Invoice (InvoiceId),
-    LineType       varchar(20)   NOT NULL CONSTRAINT CK_InvoiceLine_Type CHECK (LineType IN ('MonthlyFee', 'BusinessHours', 'OutOfHours', 'Project', 'Adjustment', 'Info', 'PrepaidPurchase', 'PrepaidDrawn', 'Consultancy', 'FixedFee', 'Other')),
+    LineType       varchar(20)   NOT NULL CONSTRAINT CK_InvoiceLine_Type CHECK (LineType IN ('MonthlyFee', 'BusinessHours', 'OutOfHours', 'Project', 'Adjustment', 'Info', 'PrepaidPurchase', 'PrepaidDrawn', 'Consultancy', 'FixedFee', 'CapDiscount', 'Other')),
     BillingCycleId int           NULL,
     WorkDate       date          NULL,          -- consultancy lines: the day the work was done
     RateType       varchar(20)   NULL,          -- which rate band the line was charged at
@@ -524,6 +524,42 @@ BEGIN
     ALTER TABLE dbo.InvoiceLine DROP CONSTRAINT CK_InvoiceLine_Type;
     ALTER TABLE dbo.InvoiceLine ADD CONSTRAINT CK_InvoiceLine_Type
         CHECK (LineType IN ('MonthlyFee', 'BusinessHours', 'OutOfHours', 'Project', 'Adjustment', 'Info', 'PrepaidPurchase', 'PrepaidDrawn', 'Consultancy', 'FixedFee', 'Other'));
+END
+
+/*---------------------------------------------------------------------------
+  2.9.0: a price cap is part of the price, not an adjustment.
+
+  A capped per-instance engagement had its cap discount written as a negative
+  'Adjustment' line carrying the engagement's id - which is exactly the shape
+  the health-check credit looks for when it works out how much credit has
+  already been handed over. fn_HealthCheckClawback, usp_Agreement_HealthCheckCredit
+  and usp_Agreement_ApplyHealthCheckCredit all read "LineType = 'Adjustment'
+  AND Amount < 0" against the engagement, because that is how the credit
+  itself is written.
+
+  So a capped health check had its cap discount counted as credit already
+  given: @Give = @Earned - @Allowed under-credited the client by the size of
+  the discount, and the clawback over-stated what was owed back by the same
+  figure. Nothing caught it because the two tests pass either side and never
+  meet - the credit tests price 1450 + 350x2 under a 3500 cap, so no cap line
+  is ever written, and the cap test is a different engagement that credit is
+  never applied to. The cap and the credit are both promises on page 1 of the
+  price sheet, so the first estate large enough to cap that then signs an
+  agreement is the sale it would have bitten on.
+
+  The line keeps its wording, its amount, its position in the document and
+  its place in the invoice total. Only its type changes, so no invoice moves.
+---------------------------------------------------------------------------*/
+IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_InvoiceLine_Type' AND definition NOT LIKE N'%CapDiscount%')
+BEGIN
+    ALTER TABLE dbo.InvoiceLine DROP CONSTRAINT CK_InvoiceLine_Type;
+    ALTER TABLE dbo.InvoiceLine ADD CONSTRAINT CK_InvoiceLine_Type
+        CHECK (LineType IN ('MonthlyFee', 'BusinessHours', 'OutOfHours', 'Project', 'Adjustment', 'Info', 'PrepaidPurchase', 'PrepaidDrawn', 'Consultancy', 'FixedFee', 'CapDiscount', 'Other'));
+    -- cap lines already written are reclassified, so an upgraded database stops mis-reading its
+    -- own history. The wording is generated in exactly one place (usp_Billing_Run below), so
+    -- matching on it cannot catch an adjustment somebody typed by hand.
+    UPDATE dbo.InvoiceLine SET LineType = 'CapDiscount'
+    WHERE LineType = 'Adjustment' AND Amount < 0 AND Description LIKE N'Estate price capped at %';
 END
 
 -- 2.6.0: invoice numbers only ever go up. The counter remembers the highest number
@@ -4281,9 +4317,12 @@ BEGIN
                     INSERT dbo.InvoiceLine (InvoiceId, LineType, EngagementId, Description, Quantity, UnitPrice, Amount)
                     VALUES (@InvoiceId, 'Info', @Eid,
                             CONVERT(nvarchar(10), @Extras) + N' further instance(s) reviewed, included in the price', 0, 0, 0);
+                -- 'CapDiscount', never 'Adjustment': the credit reads negative adjustments on an
+                -- engagement as credit it has already given, so a capped health check used to
+                -- have its cap counted against the credit it had earned. See the 2.9.0 note above.
                 IF @UnitTot < @Listed
                     INSERT dbo.InvoiceLine (InvoiceId, LineType, EngagementId, Description, Quantity, UnitPrice, Amount)
-                    VALUES (@InvoiceId, 'Adjustment', @Eid,
+                    VALUES (@InvoiceId, 'CapDiscount', @Eid,
                             N'Estate price capped at ' + NCHAR(163) + FORMAT(@Cap, 'N2'),
                             1, @UnitTot - @Listed, @UnitTot - @Listed);
             END
@@ -4449,8 +4488,12 @@ BEGIN
     DECLARE @InvoiceId int = (SELECT l.InvoiceId FROM dbo.InvoiceLine l JOIN dbo.Invoice i ON i.InvoiceId = l.InvoiceId
                               WHERE l.InvoiceLineId = @InvoiceLineId AND i.Status = 'Draft');
     IF @InvoiceId IS NULL BEGIN RAISERROR(N'Line %d not found on a draft invoice.', 16, 1, @InvoiceLineId); RETURN; END
+    -- CapDiscount belongs in this list for the same reason as the rest: the billing run wrote it,
+    -- it is part of how the estate was priced, and deleting it by hand would quietly charge the
+    -- client the uncapped total. It only became removable at all when it stopped being an
+    -- 'Adjustment', which the list has never covered.
     IF EXISTS (SELECT 1 FROM dbo.InvoiceLine WHERE InvoiceLineId = @InvoiceLineId
-               AND LineType IN ('MonthlyFee', 'BusinessHours', 'OutOfHours', 'PrepaidDrawn', 'PrepaidPurchase', 'Consultancy', 'FixedFee'))
+               AND LineType IN ('MonthlyFee', 'BusinessHours', 'OutOfHours', 'PrepaidDrawn', 'PrepaidPurchase', 'Consultancy', 'FixedFee', 'CapDiscount'))
     BEGIN RAISERROR(N'That line was produced by the billing run. Void the invoice instead, correct the time or fees, and run billing again.', 16, 1); RETURN; END
     DELETE dbo.InvoiceLine WHERE InvoiceLineId = @InvoiceLineId;
     EXEC dbo.usp_Invoice_Recalculate @InvoiceId = @InvoiceId;
@@ -5376,6 +5419,12 @@ BEGIN
 END
 GO
 
-INSERT dbo.InstallHistory (Version) VALUES ('2.8.0');   -- bump with every schema change: Molehill Manager offers the upgrade
-PRINT N'Molehill Admin 2.8.0 installed.';
+-- The version this script installs. Molehill Manager finds it by matching this exact INSERT
+-- (Installer.ScriptVersion), so bump the literal with every schema change and leave the line's
+-- shape alone. The message below reads the number back rather than repeating it: a second copy
+-- drifts, and this one still said 2.8.0 on the day 2.9.0 went to live.
+INSERT dbo.InstallHistory (Version) VALUES ('2.9.0');
+DECLARE @Installed varchar(20);
+SELECT @Installed = Version FROM dbo.InstallHistory WHERE InstallId = SCOPE_IDENTITY();
+PRINT N'Molehill Admin ' + @Installed + N' installed.';
 GO
