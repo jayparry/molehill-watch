@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 
 namespace MolehillManager;
 
@@ -373,7 +373,10 @@ public static class Queries
                     END AS Unbilled,
                (SELECT COUNT(*) FROM dbo.Ticket t WHERE t.EngagementId = e.EngagementId AND t.Status NOT IN ('Resolved', 'Closed')) AS OpenTickets,
                (SELECT COUNT(*) FROM dbo.OnboardingItem o WHERE o.AgreementId = a.AgreementId AND o.IsRequired = 1 AND o.CompletedDate IS NULL) AS OnboardingLeft,
-               e.EngagementType AS _EngagementType
+               e.EngagementType AS _EngagementType,
+               -- which page the node opens, and the reason it is a column rather than a guess at
+               -- the type: see NavNode.HasAgreement. Underscored, so MhGrid keeps it off the screen.
+               CONVERT(bit, CASE WHEN a.AgreementId IS NULL THEN 0 ELSE 1 END) AS _HasAgreement
         FROM dbo.Engagement e
         JOIN dbo.Client c ON c.ClientId = e.ClientId
         LEFT JOIN dbo.Agreement a ON a.EngagementId = e.EngagementId

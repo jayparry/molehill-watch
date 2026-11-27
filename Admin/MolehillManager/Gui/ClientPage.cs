@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -37,7 +37,13 @@ internal sealed class ClientPage : UserControl, IShellPage
         _client = client;
         _hasWork = work.Rows.Count > 0;
         _go = go;
-        _handlers = handlers;
+        // "Open their work" is the page's own, not the window's: it needs the grid's selection, and
+        // the window cannot see that. Until it was added here the action was declared by
+        // ActionRules.Client, wired by nobody, and so greyed out on every client's page with the
+        // reason "Not in the window yet - run with --tui for this one", which was untrue. Only()
+        // greys an action with no handler rather than throwing, which is right for a front end that
+        // is half moved over, and is exactly why nothing noticed for a whole release.
+        _handlers = new Dictionary<string, Action>(handlers) { ["client-work"] = Open };
 
         _summary = new TextBlock
         {

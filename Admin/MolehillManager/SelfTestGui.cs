@@ -522,22 +522,25 @@ public static partial class SelfTest
             t.Columns.Add(c, typeof(string));
         t.Columns.Add("OpenTickets", typeof(int));
         t.Columns.Add("OnboardingLeft", typeof(int));
+        // Whether an agreement hangs off the engagement, which is what decides the page that opens.
+        // An int rather than a bool because a table written out by hand reads better with 1 and 0.
+        t.Columns.Add("_HasAgreement", typeof(int));
         t.Rows.Add("MW-A-0003", "Acme Ltd", "Molehill Watch", "4 instance(s) monitored", "Current",
-            "£350/month", null, "Monitoring", 2, 0);
+            "£350/month", null, "Monitoring", 2, 0, 1);
         t.Rows.Add("C-0012", "Acme Ltd", "Consultancy", "Upgrade to SQL Server 2022", "Active",
-            "£900/day", "£1,800 (2.00 d)", "Consultancy", 0, 0);
+            "£900/day", "£1,800 (2.00 d)", "Consultancy", 0, 0, 0);
         t.Rows.Add("MW-A-0007", "Zeta Ltd", "Molehill Watch", "2 instance(s) monitored", "Current",
-            "£180/month", null, "Monitoring", 0, 3);
+            "£180/month", null, "Monitoring", 0, 3, 1);
         // Type is a display string from a CASE; _EngagementType is the value itself. They agree
         // today, so a row where they do not is the only way to check which one is being read.
         t.Rows.Add("C-0033", "Zeta Ltd", "Molehill Watch", "Health check", "Active",
-            "£700/day", null, "Consultancy", 0, 0);
+            "£700/day", null, "Consultancy", 0, 0, 0);
         // A consultancy project called "Molehill Watch" - rolling the product out, say - which is
         // the other way the same confusion bites: here it is the tree's own label that reads as a
         // support agreement while the work is nothing of the sort. Deciding from the label rather
         // than the raw type would send this one to the wrong page.
         t.Rows.Add("C-0041", "Zeta Ltd", "Consultancy", "Molehill Watch", "Active",
-            "£400/day", null, "Consultancy", 0, 0);
+            "£400/day", null, "Consultancy", 0, 0, 0);
         return t;
     }
 
@@ -744,8 +747,15 @@ public static partial class SelfTest
         var details = Details("Acme Ltd", monthly: "350", quotes: 1, rates: "own rates", address: "Leeds");
         var ran = new List<string>();
         var went = new List<string>();
+        // The ids the WINDOW really wires, read off its source rather than copied by hand. Copied by
+        // hand, this list had exactly the window's five and so reproduced its gap: "Open their work"
+        // was declared by ActionRules.Client, wired by nobody, and greyed on every client's page
+        // with "Not in the window yet". The fixture agreed with the bug, so nothing failed.
+        var fromWindow = HandlerIdsIn("ClientFor");
         var handlers = new Dictionary<string, Action>();
-        foreach (var id in new[] { "agreement-new", "engagement-new", "quote-new", "client-rates", "client-new" })
+        foreach (var id in fromWindow.Count > 0
+                     ? fromWindow
+                     : new HashSet<string> { "agreement-new", "engagement-new", "quote-new", "client-rates", "client-new" })
             handlers[id] = () => ran.Add(id);
 
         watcher.Clear();
@@ -792,6 +802,23 @@ public static partial class SelfTest
             page.Actions.Title == "Acme Ltd", page.Actions.Title);
         Check("opening their work goes to the piece selected",
             Run(page, went, () => { page.Work.Select("Ref", "C-0012"); page.Open(); }) == "Engagement:C-0012",
+            string.Join(", ", went));
+
+        // Nothing on the page may be greyed for want of a handler. That reason is reserved for an
+        // action the window has genuinely not been given yet, and on screen it reads as deliberate,
+        // so an unwired action hides behind it rather than failing anything. "Open their work" did
+        // exactly that for a whole release. An action the page handles itself counts as wired: the
+        // ones that need the grid's selection have to live there, because the window cannot see it.
+        var unwired = page.Actions.Actions
+            .Where(a => !a.Enabled && a.DisabledReason == ClientsPage.NotYet)
+            .Select(a => a.Id).ToList();
+        Check("nothing the client page offers is greyed for want of a handler",
+            unwired.Count == 0, string.Join(", ", unwired));
+        Check("and opening their work is offered rather than greyed as unbuilt",
+            page.Actions.ById("client-work")?.Enabled == true,
+            page.Actions.ById("client-work")?.DisabledReason ?? "(missing)");
+        Check("and pressing it opens the work the grid has picked",
+            Run(page, went, () => { page.Work.Select("Ref", "C-0012"); page.Handlers["client-work"](); }) == "Engagement:C-0012",
             string.Join(", ", went));
 
         // The client with nothing on. A quote needs only the client, so it has to be startable here,

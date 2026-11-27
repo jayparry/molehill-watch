@@ -2723,6 +2723,124 @@ public static partial class SelfTest
                  + "and credit of 1,200.00 with nothing already allowed, the whole 1,200.00 handed over, and a "
                  + "clawback of 2,150.00 before it and 3,350.00 after - never 2,400.00, which is the cap counted in");
 
+        /* Covering another server REPRICES a per-instance engagement, because the count it is sold
+           by is counted from the coverage rows. capRef has just been invoiced at its capped price,
+           and Engagement.UnitTotal is persisted, so letting this through would leave the engagement
+           priced on two servers while the invoice the client holds says one - and the health-check
+           credit reads the engagement, not the invoice. usp_Engagement_Update has refused this
+           since it gained the price arguments; this door had no check at all.
+
+           It goes here because it needs an engagement that has been invoiced, and the test above
+           has just made one. */
+        ExpectError("covering another server is refused once the work has been invoiced",
+            () => db.Proc("dbo.usp_Engagement_CoverInstance", ("@Engagement", capRef), ("@InstanceName", "ST-SQL02")),
+            "already been invoiced");
+        // the refusal has to come before the INSERT, or the coverage is added and only the price is
+        // saved. Nothing in that procedure opens a transaction, so counting the rows is the proof.
+        Step("and no second server was recorded against it", () =>
+            db.Scalar(@"SELECT COUNT(*) FROM dbo.EngagementInstance ei
+                        JOIN dbo.Engagement e ON e.EngagementId = ei.EngagementId
+                        WHERE e.EngagementRef = @r", ("@r", capRef)),
+            r => (int)r! == 1 ? null : $"{r} servers covered, wanted the one it was invoiced for");
+
+        /* Work that nothing will ever invoice. usp_Billing_Run covers everything between two loops
+           - step 2 invoices an agreement's billing cycles, step 4 invoices every engagement with no
+           agreement - and an engagement billed by 'AgreementCycle' with no Agreement row sits in
+           the gap. Step 2 drives off the Agreement table so it never sees it, and step 4's branches
+           cover DayRate, Hourly, FixedPrice and PerInstance only, so it falls straight through. No
+           invoice, no error, nothing anywhere to say so.
+
+           The form offers four billing modes and AgreementCycle is not one of them, so the shape
+           cannot be reached through the app at all. It is made here the way it would arrive in real
+           life: by hand, in SSMS, which the Admin Guide tells you to use. */
+        var orphanRef = $"CSTN-{stamp}";
+        Step("work billed by a cycle it has no agreement for is invoiced by nothing", () =>
+        {
+            Submit(AdminForms.NewEngagement(db, name), ("ClientName", name), ("Name", "Retainer, agreement never signed"),
+                   ("BillingMode", "Fixed price"), ("FixedPrice", "500"),
+                   ("StartDate", D(start.AddDays(-20))), ("EngagementRef", orphanRef));
+            db.Execute("UPDATE dbo.Engagement SET BillingMode = 'AgreementCycle' WHERE EngagementRef = @r", ("@r", orphanRef));
+            Submit(AdminForms.CompleteEngagement(db, orphanRef), ("CompletedOn", D(start.AddDays(-5))));
+            db.Proc("dbo.usp_Billing_Run", ("@Client", orphanRef));
+            return (int)db.Scalar(@"SELECT COUNT(*) FROM dbo.Invoice
+                                    WHERE EngagementId = (SELECT EngagementId FROM dbo.Engagement WHERE EngagementRef = @r)",
+                                  ("@r", orphanRef))!;
+        }, n => n == 0 ? null : $"{n} invoice(s) raised for work no cycle exists for");
+        // and the only thing that makes it visible. Completing it put it beyond the alert's reach,
+        // so it is reopened: a completed engagement nobody is billing any more is not a problem.
+        Step("but the dashboard says so, which is the only place it shows", () =>
+        {
+            db.Execute("UPDATE dbo.Engagement SET Status = 'Active', CompletedOn = NULL WHERE EngagementRef = @r", ("@r", orphanRef));
+            return db.Proc("dbo.usp_Dashboard", ("@AlertsOnly", true));
+        }, r => r.First!.Rows.Cast<DataRow>().Any(a2 => (string)a2["Item"] == "Nothing will invoice " + orphanRef)
+                ? null : "not flagged: " + string.Join(" | ", r.First!.Rows.Cast<DataRow>().Select(a2 => (string)a2["Item"]).Take(4)));
+        // and it must not cry wolf. Every real agreement's engagement is billed by 'AgreementCycle'
+        // too, so an alert that forgot to ask whether the agreement exists would fire on all of
+        // them, every day, which is how an alert stops being read at all.
+        Step("and it does not fire for an agreement that does exist", () =>
+            db.Proc("dbo.usp_Dashboard", ("@AlertsOnly", true)),
+            r => r.First!.Rows.Cast<DataRow>().All(a2 => (string)a2["Item"] != "Nothing will invoice " + reference)
+                 ? null : $"{reference} has an agreement and was flagged anyway");
+        Step("and cancelling it stops the nagging, because nothing is owed either way", () =>
+        {
+            db.Execute("UPDATE dbo.Engagement SET Status = 'Cancelled' WHERE EngagementRef = @r", ("@r", orphanRef));
+            return db.Proc("dbo.usp_Dashboard", ("@AlertsOnly", true));
+        }, r => r.First!.Rows.Cast<DataRow>().All(a2 => (string)a2["Item"] != "Nothing will invoice " + orphanRef)
+                ? null : "still flagged after being cancelled");
+
+        /* The column the window branches on, from the real query rather than a hand-made table.
+           Nav.Opening reads NavNode.HasAgreement, the node is built from _HasAgreement, and the gui
+           suite builds that table itself - so dropping the column from the query would send every
+           agreement to the consultancy page with every one of those tests still passing. */
+        Step("the work list says which engagements have an agreement behind them", () =>
+        {
+            var work = Queries.Engagements(db, includeEnded: true);
+            if (!work.Columns.Contains("_HasAgreement")) return "the query does not carry _HasAgreement at all";
+            string State(string reff) => work.Rows.Cast<DataRow>()
+                .Where(r2 => (string)r2["Ref"] == reff)
+                .Select(r2 => Convert.ToBoolean(r2["_HasAgreement"]) ? "yes" : "no").FirstOrDefault() ?? "missing";
+            return $"{State(reference)}/{State(conRef)}";
+        }, s2 => (string)s2! == "yes/no" ? null
+                 : $"got {s2}; wanted the agreement to say yes and the day-rate engagement to say no");
+
+        /* The invariant the billing run rests on, and the one shape that can tell the old test from
+           the new one. Step 4 used to select on EngagementType = 'Consultancy'; it asks whether an
+           Agreement row exists instead, because what keeps the money right is that the two loops
+           are DISJOINT. An engagement in both has its recurring side invoiced by step 2 and is
+           then invoiced all over again by step 4.
+
+           On today's data the two tests pick exactly the same engagements, because every agreement
+           happens to be Monitoring and every piece of consultancy happens to have no agreement. So
+           nothing here could tell them apart until something other than monitoring is sold on an
+           agreement - which is the whole point of 2.9.0, and is made here by hand because no form
+           offers it yet. Fixed price and finished, so step 4 would raise a fee for it; the
+           agreement covers no instances, so step 2 raises nothing and the only invoice that could
+           appear is the wrong one.
+
+           Under the old test this engagement was in @Engs AND @Ags, and step 4 charged the client
+           500 for work their agreement already covers. */
+        // STX, not CSTX: the suite already uses CSTX further up, and an agreement carries an
+        // agreement-style reference anyway. A clash here surfaces as a duplicate-key error
+        // from somewhere in the middle of a Submit, which takes a while to recognise.
+        var mixRef = $"STX-{stamp}";
+        Step("an agreement's own work is never invoiced again by the consultancy loop", () =>
+        {
+            Submit(AdminForms.NewAgreement(db), ("ClientName", name),
+                   ("StartDate", D(start.AddDays(-20))), ("AgreementRef", mixRef));
+            db.Execute(@"UPDATE e SET e.EngagementType = 'Consultancy', e.BillingMode = 'FixedPrice',
+                                      e.FixedPrice = 500, e.Status = 'Completed', e.CompletedOn = @d
+                         FROM dbo.Engagement e
+                         JOIN dbo.Agreement a ON a.EngagementId = e.EngagementId
+                         WHERE a.AgreementRef = @r", ("@r", mixRef), ("@d", start.AddDays(-5)));
+            db.Proc("dbo.usp_Billing_Run", ("@Client", mixRef));
+            return (int)db.Scalar(@"SELECT COUNT(*) FROM dbo.InvoiceLine l
+                                    JOIN dbo.Invoice i ON i.InvoiceId = l.InvoiceId AND i.Status <> 'Void'
+                                    JOIN dbo.Agreement a ON a.EngagementId = l.EngagementId
+                                    WHERE a.AgreementRef = @r AND l.LineType = 'FixedFee'", ("@r", mixRef))!;
+        }, n => n == 0 ? null
+                : $"{n} fixed-fee line(s) raised for work that sits on an agreement. The consultancy loop billed "
+                + "an engagement the agreement loop already has, which is the double charge the membership test exists to stop");
+
         Console.WriteLine();
         Console.WriteLine(Detail.AgreementSummary(db, reference, includeInstances: true));
         return Finish();

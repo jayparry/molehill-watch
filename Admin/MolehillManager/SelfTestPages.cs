@@ -177,6 +177,27 @@ public static partial class SelfTest
         return nothing;
     }
 
+    /// <summary>
+    ///   Every id a factory method of the window builds a handler for, read off the window's own
+    ///   source so it cannot drift from it. <see cref="WiredIds"/> scrapes the <c>RunOn*</c>
+    ///   switches; the pages the window hands a dictionary to instead - the client's page, the
+    ///   client list - are invisible to that, which is how an action declared by ActionRules and
+    ///   wired by nobody survived a release. Nothing throws when a handler is missing, by design:
+    ///   MhActionSet.Only greys the action so that a part-moved front end still runs. So the only
+    ///   thing that can catch it is a test that knows what the window really wires.
+    /// </summary>
+    private static HashSet<string> HandlerIdsIn(string method)
+    {
+        var source = RepoFile("Gui/MhWindow.cs");
+        if (source == null) return new HashSet<string>();
+        var from = source.IndexOf("private IShellPage " + method, StringComparison.Ordinal);
+        if (from < 0) return new HashSet<string>();
+        var to = source.IndexOf("\n    private", from + 10, StringComparison.Ordinal);
+        var body = to < 0 ? source[from..] : source[from..to];
+        return System.Text.RegularExpressions.Regex.Matches(body, "\\[\"([a-z-]+)\"\\]")
+            .Select(m => m.Groups[1].Value).ToHashSet();
+    }
+
     /// <summary>Every id the window has a case for. Read off the window's own source, so it cannot drift.</summary>
     private static HashSet<string> WiredIds(string method)
     {
@@ -292,6 +313,44 @@ public static partial class SelfTest
         Check("which is not something the tree's label could have told it",
             (Nav.Find(Nav.Build(SomeWork()), NavKind.Engagement, "C-0041")?.Label) == "Molehill Watch",
             Nav.Find(Nav.Build(SomeWork()), NavKind.Engagement, "C-0041")?.Label ?? "(missing)");
+
+        // What the page opens on is whether there are recurring terms to show, not what the work is
+        // called. These two are the cases the old test - EngagementType == "Consultancy" - got
+        // wrong, and neither is reachable through SomeWork() without changing the counts half the
+        // gui suite asserts, so they are built as nodes directly, the same way the orphan below is.
+        //
+        // The first is the whole of 2.9.0 in one assertion: something other than monitoring sold on
+        // a recurring agreement. Read off the type it would have gone to the consultancy page,
+        // which has no billing cycles, no included hours and no onboarding on it.
+        var retainer = new NavNode(NavKind.Engagement, "Support retainer", "R-0001")
+        {
+            EngagementType = "Consultancy",
+            HasAgreement = true
+        };
+        Check("work that is not monitoring but has an agreement opens the agreement page",
+            Nav.Opening(retainer) == Opens.Agreement, Nav.Opening(retainer).ToString());
+
+        // And the other way: typed as monitoring but with no agreement behind it. There are no
+        // terms to show, so the engagement page is the honest answer - and usp_Dashboard raises a
+        // priority 1 alert about it, because nothing will ever invoice it.
+        var noTerms = new NavNode(NavKind.Engagement, "Monitoring, unsigned", "MW-A-0099")
+        {
+            EngagementType = "Monitoring",
+            HasAgreement = false
+        };
+        Check("and monitoring with no agreement behind it does not open the agreement page",
+            Nav.Opening(noTerms) == Opens.Engagement, Nav.Opening(noTerms).ToString());
+        // The property itself, stated so that it fails if the type creeps back into the branch:
+        // same type either side of the agreement opens different pages, and different types on the
+        // same side of it open the same page. A test that merely says "these two differ" passes
+        // just as happily when the answers are swapped, which is what the old branch did.
+        Opens Opening(string type, bool hasAgreement) =>
+            Nav.Opening(new NavNode(NavKind.Engagement, type, "X-0001") { EngagementType = type, HasAgreement = hasAgreement });
+        Check("the agreement decides the page, whatever the work is called",
+            Opening("Consultancy", true) == Opens.Agreement && Opening("Monitoring", true) == Opens.Agreement
+            && Opening("Consultancy", false) == Opens.Engagement && Opening("Monitoring", false) == Opens.Engagement,
+            $"with: {Opening("Consultancy", true)}/{Opening("Monitoring", true)}  " +
+            $"without: {Opening("Consultancy", false)}/{Opening("Monitoring", false)}");
 
         Check("Tickets opens the tickets, and Billing the invoices",
             For(NavKind.Tickets) == Opens.Tickets && For(NavKind.Billing) == Opens.Billing,

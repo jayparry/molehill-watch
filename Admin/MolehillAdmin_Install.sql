@@ -3243,6 +3243,32 @@ BEGIN
     IF @All = 0 AND @InstanceName IS NULL
     BEGIN RAISERROR(N'Give @InstanceName, or @All = 1 for every server this client has.', 16, 1); RETURN; END
 
+    -- Covering another server REPRICES a per-instance engagement, because the count it is sold by
+    -- is counted from the coverage rows further down. Engagement.UnitTotal is a persisted column,
+    -- so doing that after the work has been invoiced leaves the engagement holding a figure the
+    -- sent invoice does not show - and the health-check credit reads the engagement, not the
+    -- invoice, so the client would be credited against a price they were never charged.
+    --
+    -- usp_Engagement_Update has had this check since the price arguments were added; this one had
+    -- the same effect by a different door and no check at all. Refusing matches the rule set in
+    -- "Find a server by its client, and make repricing a new coverage": a price that has been
+    -- invoiced is not overwritten in place. It has to come BEFORE the INSERT below, because
+    -- nothing here opens a transaction and XACT_ABORT does not undo a statement that already
+    -- succeeded, so refusing afterwards would leave the coverage behind and only the price right.
+    IF (SELECT BillingMode FROM dbo.Engagement WHERE EngagementId = @EngId) = 'PerInstance'
+    BEGIN
+        DECLARE @Billed nvarchar(60) = (SELECT TOP (1) ISNULL(i.InvoiceNo, N'a draft invoice')
+                                        FROM dbo.Invoice i
+                                        JOIN dbo.InvoiceLine l ON l.InvoiceId = i.InvoiceId
+                                        WHERE i.EngagementId = @EngId AND l.LineType = 'FixedFee' AND i.Status <> 'Void'
+                                        ORDER BY i.InvoiceId);
+        IF @Billed IS NOT NULL
+        BEGIN
+            RAISERROR(N'This work has already been invoiced (%s) and is priced on the servers it covers, so covering another one would change the price it was invoiced at. Void that invoice first if the coverage was wrong.', 16, 1, @Billed);
+            RETURN;
+        END
+    END
+
     INSERT dbo.EngagementInstance (EngagementId, InstanceId)
     SELECT @EngId, i.InstanceId
     FROM dbo.Instance i
@@ -4085,9 +4111,24 @@ BEGIN
     DECLARE @Ags TABLE (AgreementId int PRIMARY KEY);
     INSERT @Ags SELECT a.AgreementId FROM dbo.Agreement a
     WHERE (@OnlyEng IS NULL OR a.EngagementId = @OnlyEng) AND (@OnlyClient IS NULL OR a.ClientId = @OnlyClient);
+    -- Step 4 bills the work that is not on a recurring agreement. What keeps the money right here
+    -- is not "step 4 is for consultancy" - it is that @Ags and @Engs are DISJOINT. An engagement
+    -- in both would have its cycle fees invoiced by step 2 and the same time invoiced all over
+    -- again by step 4. Asking whether an Agreement row exists makes them disjoint by construction;
+    -- asking the engagement's type made it true only by a coincidence of the data, with nothing
+    -- enforcing it. It also stops the type deciding money, which is the point of this group: a
+    -- fourth kind of work sold tomorrow is billed by how it is billed, not by what it is called.
+    --
+    -- Note what this does NOT fix. An engagement billed by 'AgreementCycle' with no Agreement row
+    -- is invoiced by nobody either way: step 2 never sees it, and step 4's branches only cover
+    -- DayRate, Hourly, FixedPrice and PerInstance, so it falls through in silence. The membership
+    -- test does not make that loud. usp_Dashboard does, and nothing else does: no form offers
+    -- 'AgreementCycle' as a billing mode, so the shape can only be made by hand, and the procedure
+    -- does not refuse it yet.
     DECLARE @Engs TABLE (EngagementId int PRIMARY KEY);
     INSERT @Engs SELECT e.EngagementId FROM dbo.Engagement e
-    WHERE e.EngagementType = 'Consultancy' AND e.Status <> 'Cancelled'
+    WHERE NOT EXISTS (SELECT 1 FROM dbo.Agreement a WHERE a.EngagementId = e.EngagementId)
+      AND e.Status <> 'Cancelled'
       AND (@OnlyEng IS NULL OR e.EngagementId = @OnlyEng) AND (@OnlyClient IS NULL OR e.ClientId = @OnlyClient);
     DECLARE @Created TABLE (InvoiceId int);
     DECLARE @AgreementId int, @Start date, @End date, @n int, @cs date, @ce date, @pl int, @EngId int;
@@ -5047,6 +5088,25 @@ BEGIN
            + CASE WHEN i.SupportPausedFrom IS NOT NULL THEN N' - currently PAUSED.' ELSE N'.' END, NULL
     FROM dbo.vw_Invoice i JOIN dbo.Client c ON c.ClientId = i.ClientId
     WHERE i.Status = 'Sent' AND i.DueDate < @Today;
+
+    -- Work that nothing will ever invoice. usp_Billing_Run covers everything between two loops:
+    -- step 2 invoices an agreement's billing cycles, and step 4 invoices every engagement with no
+    -- agreement. An engagement billed by 'AgreementCycle' that has no Agreement row sits in the
+    -- gap - step 2 drives off the Agreement table so it never sees it, and step 4's branches only
+    -- cover DayRate, Hourly, FixedPrice and PerInstance, so it falls straight through. No invoice,
+    -- no error, no sign of it anywhere. No form offers 'AgreementCycle' as a billing mode, so this
+    -- can only arrive by hand in SSMS - which the Admin Guide tells you to use - or by an agreement
+    -- being deleted out from under its engagement. usp_Engagement_Add does not refuse it yet, so
+    -- for now this alert is the only thing between that shape and a client never being invoiced.
+    INSERT #A
+    SELECT 1, 'Billing', c.ClientName, N'Nothing will invoice ' + e.EngagementRef,
+           N'It is billed by the agreement''s monthly cycle, but it has no agreement, so no cycle '
+           + N'will ever be created for it and no invoice will ever be raised. Sign the agreement, '
+           + N'or change how the work is billed.', NULL
+    FROM dbo.Engagement e JOIN dbo.Client c ON c.ClientId = e.ClientId
+    WHERE e.BillingMode = 'AgreementCycle'
+      AND e.Status NOT IN ('Cancelled', 'Completed')
+      AND NOT EXISTS (SELECT 1 FROM dbo.Agreement a WHERE a.EngagementId = e.EngagementId);
 
     -- Pre-paid hours sold but still not on an invoice after a cycle has gone by
     INSERT #A

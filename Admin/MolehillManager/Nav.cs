@@ -1,4 +1,4 @@
-// The left-hand tree, decided apart from how it is drawn. Nothing here touches a database or a
+﻿// The left-hand tree, decided apart from how it is drawn. Nothing here touches a database or a
 // screen: Build is handed the engagements table and returns the whole tree, so what the window
 // offers - and where you are in it - can be asserted with no window at all.
 using System.Data;
@@ -23,6 +23,20 @@ public sealed record NavNode(NavKind Kind, string Label, string? Key = null)
     ///   word "Consultancy" that a CASE in the query had just produced.
     /// </summary>
     public string? EngagementType { get; init; }
+
+    /// <summary>
+    ///   Whether this engagement has an agreement attached, from the column the query carries for
+    ///   the purpose. This, not <see cref="EngagementType"/>, is what decides which page opens.
+    ///
+    ///   The difference matters because the two are not the same question. An agreement IS an
+    ///   engagement with recurring terms on it, and the agreement page is the page that shows
+    ///   those terms: billing cycles, included hours, onboarding, a weekly report. Asking "is it
+    ///   called Monitoring?" happened to pick the right page only because monitoring is the one
+    ///   thing sold on a recurring contract today. Asking "does it have terms?" is the question
+    ///   the page itself is the answer to, and it keeps working when something else is sold that
+    ///   way - which is the whole point of 2.9.0.
+    /// </summary>
+    public bool HasAgreement { get; init; }
 }
 
 /// <summary>
@@ -40,8 +54,12 @@ public static class Nav
     ///   message loop to reach and so was never tested at all. A mutation pass noticed: sending
     ///   every agreement to the consultancy page broke nothing. It is a function of the node now.
     ///
-    ///   The consultancy test is on the raw EngagementType the query carries, never on the words
-    ///   in the Type cell, which read "Molehill Watch" for a health check.
+    ///   The test is on whether the engagement has an agreement, not on what kind of work it is
+    ///   called. The agreement page exists to show recurring terms, so having them is the thing
+    ///   that should open it. It was a comparison against the raw EngagementType, which is a
+    ///   different question that gave the same answer only while monitoring was the one recurring
+    ///   product. Never on the words in the Type cell either, which read "Molehill Watch" for a
+    ///   health check.
     /// </summary>
     public static Opens Opening(NavNode node) => node.Kind switch
     {
@@ -55,7 +73,7 @@ public static class Nav
         NavKind.Billing => Opens.Billing,
         NavKind.Settings => Opens.Settings,
         NavKind.Engagement when node.Key != null =>
-            node.EngagementType == "Consultancy" ? Opens.Engagement : Opens.Agreement,
+            node.HasAgreement ? Opens.Agreement : Opens.Engagement,
         _ => Opens.NotBuilt
     };
     /// <summary>The breadcrumb separator. One place, so the window does not spell it twice.</summary>
@@ -110,7 +128,8 @@ public static class Nav
                 Children = work.TryGetValue(name, out var rows)
                     ? rows.Select(r => new NavNode(NavKind.Engagement, EngagementLabel(r), Text(r, "Ref"))
                       {
-                          EngagementType = Text(r, "_EngagementType")
+                          EngagementType = Text(r, "_EngagementType"),
+                          HasAgreement = Flag(r, "_HasAgreement")
                       }).ToList()
                     : Array.Empty<NavNode>()
             })
@@ -132,6 +151,19 @@ public static class Nav
 
     private static string? Text(DataRow row, string column) =>
         row.Table.Columns.Contains(column) && row[column] is string s ? s : null;
+
+    /// <summary>
+    ///   A yes/no column, false when it is not there at all. It takes an int as well as a bit,
+    ///   because a hand-written test table is easier to read with 1 and 0 in it than with
+    ///   true and false, and both arrive here as the same question.
+    /// </summary>
+    private static bool Flag(DataRow row, string column) =>
+        row.Table.Columns.Contains(column) && row[column] switch
+        {
+            bool b => b,
+            int i => i != 0,
+            _ => false
+        };
 
     /// <summary>The node for a kind and key, or null when the tree has no such thing any more.</summary>
     public static NavNode? Find(IReadOnlyList<NavNode> roots, NavKind kind, string? key = null) =>
