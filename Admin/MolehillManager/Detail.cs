@@ -74,6 +74,30 @@ public static class Detail
 
     // ------------------------------------------------------------------ the summaries
 
+    /// <summary>
+    ///   What the business sells, as a table you can read. Not a settings screen: a service is a
+    ///   row in dbo.Service and adding one is an INSERT, which is the point of 2.9.0 - the three
+    ///   things sold today are data, not three branches in the code. Shown rather than edited here
+    ///   on purpose, because editing it needs decisions (what happens to work already sold under a
+    ///   service you retire) that nothing has asked for yet.
+    /// </summary>
+    public static string ServicesSummary(AdminDb db)
+    {
+        var services = Queries.Services(db);
+        if (services.Rows.Count == 0)
+            return "Nothing in the catalogue, which should not be possible: the install script seeds it.";
+        var sb = new StringBuilder();
+        sb.AppendLine("What we sell. Each of these is a row in dbo.Service, and another one is an INSERT.");
+        sb.AppendLine();
+        sb.Append(Output.TextTable(services));
+        sb.AppendLine();
+        sb.AppendLine("\"Earns credit\" is the health-check credit on the price sheet: finishing that work earns");
+        sb.AppendLine("credit against a support agreement the client then signs. It is a property of the service,");
+        sb.AppendLine("not a shape the billing goes looking for, which is how anything else sold by the instance");
+        sb.AppendLine("used to earn it by accident.");
+        return sb.ToString();
+    }
+
     /// <summary>The agreement in a few lines; with the instances and contacts for the Clients tab preview.</summary>
     public static string AgreementSummary(AdminDb db, string agreementRef, bool includeInstances)
     {

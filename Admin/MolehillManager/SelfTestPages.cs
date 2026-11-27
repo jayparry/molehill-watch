@@ -186,11 +186,20 @@ public static partial class SelfTest
     ///   MhActionSet.Only greys the action so that a part-moved front end still runs. So the only
     ///   thing that can catch it is a test that knows what the window really wires.
     /// </summary>
-    private static HashSet<string> HandlerIdsIn(string method)
+    private static HashSet<string> HandlerIdsIn(string method) =>
+        HandlerIdsIn("Gui/MhWindow.cs", "private IShellPage " + method);
+
+    /// <summary>
+    ///   The same, for any file and any method signature - the terminal builds its dictionaries in
+    ///   a different shape, and it has no greying at all: Picker.Actions throws on an action with
+    ///   no handler, so an id offered there and not wired there is an exception in front of a
+    ///   person rather than a greyed button.
+    /// </summary>
+    private static HashSet<string> HandlerIdsIn(string file, string signature)
     {
-        var source = RepoFile("Gui/MhWindow.cs");
+        var source = RepoFile(file);
         if (source == null) return new HashSet<string>();
-        var from = source.IndexOf("private IShellPage " + method, StringComparison.Ordinal);
+        var from = source.IndexOf(signature, StringComparison.Ordinal);
         if (from < 0) return new HashSet<string>();
         var to = source.IndexOf("\n    private", from + 10, StringComparison.Ordinal);
         var body = to < 0 ? source[from..] : source[from..to];
@@ -274,6 +283,33 @@ public static partial class SelfTest
         t.Rows.Add(name);
         t.Rows.Add(name);
         return t;
+    }
+
+    /// <summary>
+    ///   Every action the terminal's Clients tab offers is one it can run. The window greys an
+    ///   action with no handler, which is a supported state for a front end that is half moved
+    ///   over; the terminal does not - Picker.Actions throws. So adding something to
+    ///   ActionRules.Clients and wiring it only in the window breaks the terminal, in front of
+    ///   somebody, and every suite stays green. That is exactly what "What we sell" did.
+    /// </summary>
+    private static void CheckTerminalWiring()
+    {
+        var wired = HandlerIdsIn("MainWindow.cs", "private (MhActionSet Set, Dictionary<string, Action> Handlers) Clients()");
+        if (wired.Count == 0) { Console.WriteLine("SKIP  the terminal's wiring (no source beside the exe)"); return; }
+
+        // both shapes the tab has: nothing selected, and a row selected. The rules offer more in
+        // the second, and the terminal adds the handlers for those under the same condition.
+        foreach (var (what, set) in new[]
+                 {
+                     ("with nothing selected", ActionRules.Clients(null, null, false)),
+                     ("with a support agreement selected", ActionRules.Clients("MW-A-0003", "Acme Ltd", false)),
+                     ("with consultancy selected", ActionRules.Clients("C-0012", "Acme Ltd", true))
+                 })
+        {
+            var lost = set.Actions.Where(a => a.Enabled && !wired.Contains(a.Id)).Select(a => a.Id).ToList();
+            Check($"the terminal can run everything its Clients tab offers {what}",
+                lost.Count == 0, string.Join(", ", lost));
+        }
     }
 
     private static void CheckWhatOpens()

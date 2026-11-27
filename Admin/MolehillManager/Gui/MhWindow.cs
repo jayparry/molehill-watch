@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -620,7 +620,8 @@ internal sealed class MhWindow : Window
         return new ClientsPage(work, _showEnded, ShowEnded, (kind, key) => _shell.Go(kind, key),
             new Dictionary<string, Action>
             {
-                ["client-new"] = NewClient
+                ["client-new"] = NewClient,
+                ["services-list"] = () => Dialogs.Read(this, "What we sell", Reading(Detail.ServicesSummary(_db)))
             });
     }
 

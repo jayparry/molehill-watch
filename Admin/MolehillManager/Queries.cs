@@ -387,6 +387,26 @@ public static class Queries
         ORDER BY c.ClientName, CASE e.EngagementType WHEN 'Monitoring' THEN 0 ELSE 1 END, e.EngagementRef;
         """, ("@IncludeEnded", includeEnded));
 
+    /// <summary>
+    ///   The catalogue: what the business sells. Reference data, like the price lists, and the
+    ///   place a form will get its choices from once work is started by picking a service rather
+    ///   than by picking which of two buttons to press.
+    /// </summary>
+    public static DataTable Services(AdminDb db) => db.Query("""
+        SELECT s.Name AS Service, s.ServiceCode AS Code,
+               CASE s.DefaultBillingMode WHEN 'AgreementCycle' THEN 'monthly cycle'
+                                         WHEN 'DayRate'        THEN 'by the day'
+                                         WHEN 'Hourly'         THEN 'by the hour'
+                                         WHEN 'PerInstance'    THEN 'by the ' + ISNULL(s.UnitNoun, 'unit')
+                                         ELSE 'a fixed price' END AS [Billed],
+               ISNULL(s.RefPrefix + '-0000', '') AS [References],
+               CASE WHEN s.EarnsAgreementCredit = 1 THEN 'yes' ELSE '' END AS [Earns credit],
+               (SELECT COUNT(*) FROM dbo.Engagement e WHERE e.ServiceId = s.ServiceId) AS [Sold],
+               CASE WHEN s.Active = 1 THEN '' ELSE 'retired' END AS [Status]
+        FROM dbo.Service s
+        ORDER BY s.SortOrder, s.Name;
+        """);
+
     public static DataRow? Engagement(AdminDb db, string engagementRef)
     {
         var t = db.Query("""

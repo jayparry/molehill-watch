@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 using System.Text;
 using Terminal.Gui;
 
@@ -337,7 +337,11 @@ public sealed class MainWindow
             ["client-new"] = NewClient,
             ["quote-new"] = () => Ui.Form(AdminForms.AddQuote(_db), RefreshAll),
             ["agreement-new"] = () => Ui.Form(AdminForms.NewAgreement(_db), RefreshAll),
-            ["engagement-new"] = () => Ui.Form(AdminForms.NewEngagement(_db, name), RefreshAll)
+            ["engagement-new"] = () => Ui.Form(AdminForms.NewEngagement(_db, name), RefreshAll),
+            // the catalogue, read-only, from the same shared summary the window shows. Picker.Actions
+            // THROWS on an action with no handler - it has no greying - so anything ActionRules
+            // offers here has to be wired here, and the test below holds this list to that.
+            ["services-list"] = () => Output.Text("What we sell", Detail.ServicesSummary(_db))
         };
         if (reference != null)
         {

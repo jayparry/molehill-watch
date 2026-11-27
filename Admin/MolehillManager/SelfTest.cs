@@ -667,6 +667,90 @@ public static partial class SelfTest
             Step("finishing it", () => AdminInstaller.Install(a));
             Check("finished and ready", AdminInstaller.Inspect(a).State == DbState.Ready);
 
+            /* 3b. Re-installing over a database that has been USED must not change its data. The app
+               re-runs this script on every upgrade and tells the user it is safe, so a migration
+               step left unguarded is not a migration at all - it is a rule re-imposed every time.
+
+               The 2.8.0 step that links a monitoring engagement to the servers its agreement covers
+               had no guard, and nothing else maintains those rows once the migration is done. So
+               coverage added through the app months later was linked by the installer the next time
+               it ran, silently adding rows the application itself would never create. The other
+               three steps in that group are all guarded with COL_LENGTH on the old column; this one
+               was not. */
+            adb.Proc("dbo.usp_Client_Add", ("@ClientName", "Covered Ltd"));
+            adb.Proc("dbo.usp_Agreement_Create", ("@ClientName", "Covered Ltd"), ("@StartDate", DateTime.Today.AddMonths(-2)));
+            adb.Proc("dbo.usp_Instance_Add", ("@Client", "Covered Ltd"), ("@InstanceName", "COV-SQL01"), ("@SqlVersion", "2022"));
+            int Linked() => Convert.ToInt32(adb.Scalar("SELECT COUNT(*) FROM dbo.EngagementInstance"));
+            int Covered() => Convert.ToInt32(adb.Scalar("SELECT COUNT(*) FROM dbo.AgreementInstance"));
+            var (linkedBefore, coveredBefore) = (Linked(), Covered());
+            Check("a covered server is on the agreement and not on the engagement",
+                coveredBefore == 1 && linkedBefore == 0, $"{coveredBefore} covered, {linkedBefore} linked");
+
+            // A service corrected by hand must survive the next install. The backfill fills in only
+            // what has nothing recorded yet; if it re-classified instead, it would overwrite the
+            // correction with the very guess that was corrected - and the guess for an agreement's
+            // engagement is Molehill Watch, so this is the case that would show it.
+            adb.Execute("""
+                UPDATE e SET e.ServiceId = s.ServiceId
+                FROM dbo.Engagement e
+                JOIN dbo.Client c ON c.ClientId = e.ClientId
+                CROSS JOIN dbo.Service s
+                WHERE c.ClientName = N'Covered Ltd' AND s.ServiceCode = 'PROJECT';
+                """);
+            Step("re-installing over a used database", () => AdminInstaller.Install(a));
+            Check("changes none of its data",
+                Linked() == linkedBefore && Covered() == coveredBefore,
+                $"coverage {coveredBefore} -> {Covered()}, links {linkedBefore} -> {Linked()}");
+            Check("and leaves a service somebody corrected by hand alone",
+                (adb.Scalar("""
+                    SELECT s.ServiceCode FROM dbo.Engagement e
+                    JOIN dbo.Client c ON c.ClientId = e.ClientId
+                    JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                    WHERE c.ClientName = N'Covered Ltd'
+                    """) as string) == "PROJECT",
+                adb.Scalar("""
+                    SELECT ISNULL(s.ServiceCode, '(none)') FROM dbo.Engagement e
+                    JOIN dbo.Client c ON c.ClientId = e.ClientId
+                    LEFT JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                    WHERE c.ClientName = N'Covered Ltd'
+                    """) as string ?? "(no row)");
+            Check("and it is still ready afterwards", AdminInstaller.Inspect(a).State == DbState.Ready);
+
+            /* The classifying backfill itself, which nothing else in any suite reaches. On a fresh
+               install every engagement is written by a procedure that sets the service, so the
+               UPDATE that works out what EXISTING work is only ever runs on a database coming from
+               before 2.9.0 - which is every real one there is. A mutation making it call everything
+               project work passed all 289 write-suite tests, because none of them arrive that way.
+
+               Simulated by putting the column back the way the upgrade finds it: nullable, empty,
+               with work of each shape already there. */
+            adb.Proc("dbo.usp_Engagement_Add", ("@Client", "Covered Ltd"), ("@Name", "Health check of the estate"),
+                     ("@BillingMode", "PerInstance"), ("@FirstUnitPrice", 1450m));
+            adb.Proc("dbo.usp_Engagement_Add", ("@Client", "Covered Ltd"), ("@Name", "Warehouse migration"),
+                     ("@BillingMode", "DayRate"), ("@DayRate", 600m));
+            adb.Execute("""
+                ALTER TABLE dbo.Engagement ALTER COLUMN ServiceId int NULL;
+                UPDATE dbo.Engagement SET ServiceId = NULL;
+                """);
+            Step("re-installing works out what existing work is", () => AdminInstaller.Install(a));
+            Step("the monitoring agreement, the per-instance check and the day-rate project each land right", () =>
+                (string)adb.Scalar("""
+                    SELECT STRING_AGG(x.Line, ', ') WITHIN GROUP (ORDER BY x.Line) FROM (
+                        SELECT CASE WHEN e.EngagementType = 'Monitoring' THEN 'monitoring'
+                                    WHEN e.BillingMode = 'PerInstance'   THEN 'per-instance'
+                                    ELSE 'day-rate' END + '=' + ISNULL(s.ServiceCode, '(none)') AS Line
+                        FROM dbo.Engagement e
+                        JOIN dbo.Client c ON c.ClientId = e.ClientId
+                        LEFT JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                        WHERE c.ClientName = N'Covered Ltd') x
+                    """)!,
+                r => r == "day-rate=PROJECT, monitoring=MOLEHILL_WATCH, per-instance=HEALTH_CHECK" ? null : r);
+            Check("and the column is NOT NULL again afterwards",
+                Convert.ToInt32(adb.Scalar("""
+                    SELECT CONVERT(int, is_nullable) FROM sys.columns
+                    WHERE object_id = OBJECT_ID('dbo.Engagement') AND name = 'ServiceId'
+                    """)) == 0);
+
             // 4. an existing empty database, with a name that needs quoting
             var b = Config(Db("empty [x]"));
             created.Add(b.Connection.Database);
@@ -2840,6 +2924,168 @@ public static partial class SelfTest
         }, n => n == 0 ? null
                 : $"{n} fixed-fee line(s) raised for work that sits on an agreement. The consultancy loop billed "
                 + "an engagement the agreement loop already has, which is the double charge the membership test exists to stop");
+
+        /* The whole premise of the catalogue, as one assertion. Before this, a health check was
+           recognised as "EngagementType = 'Consultancy' AND BillingMode = 'PerInstance'" wherever
+           it mattered, so ANYTHING else sold by the server earned health-check credit against a
+           support agreement by accident. There was no way to sell a fourth thing at all without
+           changing the schema.
+
+           A security review, sold by the server like a health check, is one INSERT. It covers the
+           same servers, it is per-instance, it is priced, it is finished - every condition the old
+           sniff tested - and it earns nothing, because earning credit is a property of the service
+           and this service does not have it. */
+        var otherRef = $"CSTS-{stamp}";
+        Step("a fourth thing sold by the server is one INSERT, and earns no agreement credit", () =>
+        {
+            db.Execute(@"INSERT dbo.Service (ServiceCode, Name, DefaultBillingMode, UnitNoun, RefPrefix, EarnsAgreementCredit, SortOrder)
+                         SELECT 'SECURITY_REVIEW', N'SQL Server security review', 'PerInstance', N'SQL Server instance', 'SEC', 0, 40
+                         WHERE NOT EXISTS (SELECT 1 FROM dbo.Service WHERE ServiceCode = 'SECURITY_REVIEW')");
+
+            // what the agreement is owed before it exists at all
+            decimal Credit() => (decimal)db.Scalar(@"SELECT ISNULL(SUM(k.Credit), 0) FROM dbo.Agreement a
+                                                     CROSS APPLY dbo.fn_HealthCheckCredit(a.AgreementId) k
+                                                     WHERE a.AgreementRef = @r", ("@r", reference))!;
+            var before = Credit();
+
+            Submit(AdminForms.NewEngagement(db, name), ("ClientName", name), ("Name", "Security review of the estate"),
+                   ("BillingMode", "Per instance"), ("FirstUnitPrice", "900"),
+                   ("StartDate", D(start.AddDays(-20))), ("EngagementRef", otherRef));
+            // there is no @Service parameter yet, so the service is set the way it will be set from
+            // the form once there is one. Everything else about the work is a health check's shape.
+            db.Execute(@"UPDATE e SET e.ServiceId = s.ServiceId FROM dbo.Engagement e
+                         CROSS JOIN dbo.Service s
+                         WHERE e.EngagementRef = @r AND s.ServiceCode = 'SECURITY_REVIEW'", ("@r", otherRef));
+            db.Proc("dbo.usp_Engagement_CoverInstance", ("@Engagement", otherRef), ("@InstanceName", "ST-SQL01"));
+            Submit(AdminForms.CompleteEngagement(db, otherRef), ("CompletedOn", D(start.AddDays(-9))));
+
+            var sees = db.Proc("dbo.usp_Agreement_HealthCheckCredit", ("@Client", reference)).First!
+                         .Rows.Cast<DataRow>().Count(r2 => (string)r2["EngagementRef"] == otherRef);
+            return $"{sees}/{before}/{Credit()}";
+        }, s2 => (string)s2! is var got && got.StartsWith("0/") && got.Split('/')[1] == got.Split('/')[2] ? null
+                 : $"got {got}; wanted the credit not to see it at all (0) and the agreement's credit to be "
+                 + "unchanged either side of it. Anything else means a service that does not earn credit earned some");
+
+        /* And the reference series belongs to the service, not to one house-wide setting. Proved by
+           moving it: a service whose RefPrefix changes starts numbering its work differently, with
+           the ConsultancyRefPrefix setting left exactly as it was. */
+        Step("the reference series comes from the service, not from one setting for all of them", () =>
+        {
+            var setting = (string)db.Scalar("SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'")!;
+            db.Execute("UPDATE dbo.Service SET RefPrefix = 'HCX' WHERE ServiceCode = 'HEALTH_CHECK'");
+            try
+            {
+                Submit(AdminForms.NewEngagement(db, name), ("ClientName", name), ("Name", "Health check, own series"),
+                       ("BillingMode", "Per instance"), ("FirstUnitPrice", "100"), ("StartDate", D(start.AddDays(-20))));
+                var made = (string)db.Scalar(@"SELECT TOP (1) EngagementRef FROM dbo.Engagement
+                                               WHERE Name = N'Health check, own series' ORDER BY EngagementId DESC")!;
+                var stillSet = (string)db.Scalar("SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'")!;
+                return $"{made.Split('-')[0]}/{setting}/{stillSet}";
+            }
+            finally
+            {
+                db.Execute(@"UPDATE dbo.Service SET RefPrefix = ISNULL(NULLIF((SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'), N''), 'CON')
+                             WHERE ServiceCode = 'HEALTH_CHECK'");
+            }
+        }, s2 => (string)s2! is var got2 && got2.StartsWith("HCX/") && got2.Split('/')[1] == got2.Split('/')[2] ? null
+                 : $"got {got2}; wanted the new work to take the service's HCX prefix while the house setting stayed put");
+
+        /* What a per-instance invoice is MADE OF, for the five shapes it can take. Types and
+           amounts, never words - the point is to pin the arithmetic and the line structure now, so
+           that rewriting the wording later (the prose at these lines still says "SQL Server
+           instance" in so many words, which is what stops a fourth thing being sold by the unit)
+           can be shown to have changed nothing but the words.
+
+           The fifth is the one worth having: a cap set to exactly the listed price. The cap line is
+           written when UnitTotal < Listed, so at equality there must be NO line at all. Written as
+           <= it would put a cheerful "capped at" line of 0.00 on the invoice, and every total in
+           the suite would still be right. */
+        Step("a per-instance invoice is built from the same five shapes, to the penny", () =>
+        {
+            string Shape(string suffix, string first, string? extra, int? units, string? cap)
+            {
+                var reff = $"CSTF{suffix}-{stamp}";
+                var fields = new List<(string, string)>
+                {
+                    ("ClientName", name), ("Name", $"Health check shape {suffix}"),
+                    ("BillingMode", "Per instance"), ("FirstUnitPrice", first),
+                    ("StartDate", D(start.AddDays(-20))), ("EngagementRef", reff)
+                };
+                if (extra != null) fields.Add(("ExtraUnitPrice", extra));
+                if (units != null) fields.Add(("UnitCount", units.Value.ToString()));
+                if (cap != null) fields.Add(("PriceCap", cap));
+                Submit(AdminForms.NewEngagement(db, name), fields.ToArray());
+                Submit(AdminForms.CompleteEngagement(db, reff), ("CompletedOn", D(start.AddDays(-8))));
+                var choice = Queries.EngagementChoices(db).First(c => Queries.RefFromChoice(c) == reff);
+                Submit(AdminForms.RunBilling(db), ("Client", choice));
+
+                var lines = db.Query(@"SELECT l.LineType, l.Quantity, l.UnitPrice, l.Amount
+                                       FROM dbo.InvoiceLine l
+                                       JOIN dbo.Invoice i ON i.InvoiceId = l.InvoiceId AND i.Status <> 'Void'
+                                       WHERE l.EngagementId = (SELECT EngagementId FROM dbo.Engagement WHERE EngagementRef = @r)
+                                       ORDER BY l.InvoiceLineId", ("@r", reff)).Rows.Cast<DataRow>()
+                    .Select(r2 => $"{r2["LineType"]} {r2["Quantity"]}x{r2["UnitPrice"]}={r2["Amount"]}");
+                var total = db.Scalar(@"SELECT SUM(l.Amount) FROM dbo.InvoiceLine l
+                                        JOIN dbo.Invoice i ON i.InvoiceId = l.InvoiceId AND i.Status <> 'Void'
+                                        WHERE l.EngagementId = (SELECT EngagementId FROM dbo.Engagement WHERE EngagementRef = @r)",
+                                      ("@r", reff));
+                return string.Join(" + ", lines) + $" => {total}";
+            }
+
+            return string.Join("\n       ", new[]
+            {
+                "one instance:        " + Shape("A", "1450", null, null, null),
+                "extras priced:       " + Shape("B", "1450", "350", 3, null),
+                "extras included:     " + Shape("C", "1450", "0", 3, null),
+                "capped:              " + Shape("D", "1450", "350", 10, "3500"),
+                "capped at the price: " + Shape("E", "1450", "350", 3, "2150")
+            });
+        }, s2 =>
+        {
+            var want = string.Join("\n       ", new[]
+            {
+                // one instance, nothing else: one line, and no cap line for 1450 = 1450
+                "one instance:        FixedFee 1.00x1450.00=1450.00 => 1450.00",
+                // two more at 350 each, on their own line as a quantity
+                "extras priced:       FixedFee 1.00x1450.00=1450.00 + FixedFee 2.00x350.00=700.00 => 2150.00",
+                // included rather than free: an Info line that charges nothing, so the client can
+                // see the other two were reviewed and not forgotten
+                "extras included:     FixedFee 1.00x1450.00=1450.00 + Info 0.00x0.00=0.00 => 1450.00",
+                // 1450 + 9x350 = 4600 listed, capped to 3500, so the discount is exactly -1100
+                "capped:              FixedFee 1.00x1450.00=1450.00 + FixedFee 9.00x350.00=3150.00 + CapDiscount 1.00x-1100.00=-1100.00 => 3500.00",
+                // the cap equals the listed price: no line, not a line of zero
+                "capped at the price: FixedFee 1.00x1450.00=1450.00 + FixedFee 2.00x350.00=700.00 => 2150.00"
+            });
+            return (string)s2! == want ? null : $"got\n       {s2}\n   wanted\n       {want}";
+        });
+
+        /* Every piece of work is something, and the database says so rather than trusting that it
+           will be. Asserted as the constraint and not only as a count of rows, because the whole
+           value of the catalogue downstream - a credit flag that can be relied on, an invoice noun
+           that can be read off the service - rests on the column never being empty. A migration
+           that quietly left it nullable would pass every other test in this suite. */
+        Step("every piece of work and every quote names a service, and has to", () =>
+            db.Scalar(@"SELECT CONVERT(varchar(10), (SELECT COUNT(*) FROM dbo.Engagement WHERE ServiceId IS NULL))
+                      + '/' + CONVERT(varchar(10), (SELECT COUNT(*) FROM dbo.Quote WHERE ServiceId IS NULL))
+                      + '/' + (SELECT CONVERT(varchar(5), is_nullable) FROM sys.columns
+                               WHERE object_id = OBJECT_ID('dbo.Engagement') AND name = 'ServiceId')
+                      + '/' + (SELECT CONVERT(varchar(5), is_nullable) FROM sys.columns
+                               WHERE object_id = OBJECT_ID('dbo.Quote') AND name = 'ServiceId')"),
+            r => (string)r! == "0/0/0/0" ? null
+                 : $"got {r}; wanted no work and no quote without a service, and both columns NOT NULL");
+
+        // The catalogue as the window shows it. Read-only, and off the client list rather than a
+        // nav node of its own: a sixth top-level node is a navigation decision, and this one is
+        // reference data about the business, which is where "What we sell" belongs.
+        Step("the catalogue can be read in the app, and says what each service is billed by", () =>
+        {
+            var shown = Detail.ServicesSummary(db);
+            var want = new[] { "Molehill Watch SQL Server support", "monthly cycle",
+                               "SQL Server health check", "by the SQL Server instance",
+                               "Project work", "by the day", "SQL Server security review" };
+            var missing = want.Where(w => !shown.Contains(w)).ToList();
+            return missing.Count > 0 ? "missing: " + string.Join(", ", missing) : "";
+        }, s2 => (string)s2! == "" ? null : (string)s2!);
 
         Console.WriteLine();
         Console.WriteLine(Detail.AgreementSummary(db, reference, includeInstances: true));

@@ -115,6 +115,43 @@ CREATE TABLE dbo.Contact (
     IsBillingContact bit           NOT NULL CONSTRAINT DF_Contact_Billing DEFAULT 0, -- receives invoices (the only billing setting)
     IsActive         bit           NOT NULL CONSTRAINT DF_Contact_Active DEFAULT 1);
 
+/*---------------------------------------------------------------------------
+  2.9.0: what the business sells, as rows rather than as branches in code.
+
+  Until now nothing recorded what a piece of work WAS. A health check was
+  recognised as "EngagementType = 'Consultancy' AND BillingMode =
+  'PerInstance'" wherever it mattered, which means anything else ever sold by
+  the server would have earned health-check credit against a support
+  agreement by accident. Selling a fourth thing needed a schema change.
+
+  A service is the identity; BillingMode stays exactly as it was and still
+  decides how the work is invoiced. The two are different questions: a
+  retainer and a block of days are both DayRate, and the same service could
+  be sold either by the day or at a fixed price.
+
+  EarnsAgreementCredit is the one that was a guess. UnitNoun is what lets
+  something else be sold by the unit, because the invoice wording for a
+  per-instance line is otherwise hard-coded to SQL Server instances.
+  RefPrefix replaces the single ConsultancyRefPrefix setting, so each service
+  can take its own reference series.
+---------------------------------------------------------------------------*/
+IF OBJECT_ID(N'dbo.Service') IS NULL
+CREATE TABLE dbo.Service (
+    ServiceId            int IDENTITY(1,1) CONSTRAINT PK_Service PRIMARY KEY,
+    ServiceCode          varchar(30)   NOT NULL CONSTRAINT UQ_Service_Code UNIQUE,
+    Name                 nvarchar(200) NOT NULL,        -- what appears on an invoice line
+    -- what the form offers first. A DEFAULT, never a second axis to test against: every
+    -- decision about when work is invoiced reads Engagement.BillingMode, as it always has.
+    DefaultBillingMode   varchar(20)   NOT NULL CONSTRAINT CK_Service_Mode
+                         CHECK (DefaultBillingMode IN ('AgreementCycle', 'DayRate', 'Hourly', 'FixedPrice', 'PerInstance')),
+    UnitNoun             nvarchar(50)  NULL,            -- 'SQL Server instance'; NULL = not sold by the unit
+    RefPrefix            varchar(10)   NULL,            -- 'CON' -> CON-0001. NULL = the house default
+    -- whether finishing this work earns credit against a support agreement the client then signs.
+    -- This is the flag that replaces the sniff; see fn_HealthCheckCredit.
+    EarnsAgreementCredit bit           NOT NULL CONSTRAINT DF_Service_Credit DEFAULT 0,
+    Active               bit           NOT NULL CONSTRAINT DF_Service_Active DEFAULT 1,
+    SortOrder            int           NOT NULL CONSTRAINT DF_Service_Sort DEFAULT 100);
+
 -- 2.0.0: an engagement is anything the business bills a client for. A Molehill Watch
 -- support agreement is one kind (details in dbo.Agreement); consultancy work is another.
 IF OBJECT_ID(N'dbo.Engagement') IS NULL
@@ -962,13 +999,31 @@ GO
 -- a monitoring engagement looks at everything its agreement covers. Consultancy engagements get
 -- nothing: there is no record of what an old health check examined, and inventing one would create
 -- health-check credit out of nothing.
-INSERT dbo.EngagementInstance (EngagementId, InstanceId)
-SELECT a.EngagementId, ai.InstanceId
-FROM dbo.AgreementInstance ai
-JOIN dbo.Agreement a ON a.AgreementId = ai.AgreementId
-WHERE a.EngagementId IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM dbo.EngagementInstance ei
-                  WHERE ei.EngagementId = a.EngagementId AND ei.InstanceId = ai.InstanceId);
+-- Two things wrong with this step, both found by running the install twice over a database that
+-- had been used, which is what every upgrade does.
+--
+-- DISTINCT, because dbo.AgreementInstance holds one row per coverage PERIOD:
+-- UQ_AgreementInstance is on (AgreementId, InstanceId, CoveredFrom), so a server taken off cover
+-- and put back has two rows, which is a workflow usp_Instance_Add deliberately allows. Without it
+-- this SELECT offers the same (EngagementId, InstanceId) pair twice and PK_EngagementInstance
+-- rejects the second, failing an install the app itself describes to the user as safe to re-run.
+-- The NOT EXISTS below only rules out pairs that are already there; it cannot see a duplicate
+-- inside the set being inserted.
+--
+-- And the COL_LENGTH guard, which the three steps above it have and this one did not. Without it
+-- this is not a migration at all, it is a rule enforced on every install: coverage added through
+-- the app months later would be linked here the next time the script ran, because nothing else
+-- maintains these rows for a monitoring engagement. On a used database that silently added rows
+-- the application would never have created. Guarded, it does what the others do - fill the new
+-- shape in while the old one is still there, once.
+IF COL_LENGTH(N'dbo.Instance', N'AgreementId') IS NOT NULL
+    INSERT dbo.EngagementInstance (EngagementId, InstanceId)
+    SELECT DISTINCT a.EngagementId, ai.InstanceId
+    FROM dbo.AgreementInstance ai
+    JOIN dbo.Agreement a ON a.AgreementId = ai.AgreementId
+    WHERE a.EngagementId IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM dbo.EngagementInstance ei
+                      WHERE ei.EngagementId = a.EngagementId AND ei.InstanceId = ai.InstanceId);
 GO
 
 -- a consultancy day is 8 hours, which is what the price sheet sells. Only touched where it is still
@@ -1047,6 +1102,119 @@ BEGIN
     IF @fkT IS NOT NULL EXEC(N'ALTER TABLE dbo.Ticket DROP CONSTRAINT ' + @fkT);
     ALTER TABLE dbo.Ticket DROP COLUMN AgreementId;
     PRINT N'Tickets now belong to the client and name the work that bills them.';
+END
+GO
+
+/*-----------------------------------------------------------------------------
+  2.9.0: every piece of work names the service it is, and every quote names
+  the service being quoted for.
+
+  Placed here, at the end of the region rather than at the top with the other
+  2.9.0 change, for one reason: the check below asks whether a per-instance
+  engagement recorded the servers it looked at, and the rows that answer that
+  only exist once 2.8.0 above has moved instances off the agreement. Run any
+  earlier and a database coming from 2.7 reports every health check it has as
+  unclassifiable, which would be a false alarm about the one thing this
+  migration is most careful with.
+
+  The seed cannot use dbo.fn_Setting: functions are created in section 3, long
+  after this runs, so it reads dbo.Setting directly and falls back to the
+  shipped default on a fresh install where section 2 has not run yet.
+-----------------------------------------------------------------------------*/
+
+-- The three things sold today. WHERE NOT EXISTS on the code, so re-running changes nothing and
+-- anything edited by hand afterwards is left alone: this is a catalogue, not a fixed list.
+INSERT dbo.Service (ServiceCode, Name, DefaultBillingMode, UnitNoun, RefPrefix, EarnsAgreementCredit, SortOrder)
+SELECT v.ServiceCode, v.Name, v.DefaultBillingMode, v.UnitNoun, v.RefPrefix, v.EarnsAgreementCredit, v.SortOrder
+FROM (VALUES
+    -- the monitoring agreement. Its fees are per instance per month, but they come from the price
+    -- list and the coverage rows, not from a unit count on the engagement, so it has no UnitNoun.
+    ('MOLEHILL_WATCH', N'Molehill Watch SQL Server support', 'AgreementCycle', NULL, NULL, CONVERT(bit, 0), 10),
+    -- the only thing that earns credit against an agreement, which was previously worked out by
+    -- looking at the engagement's type and billing mode
+    ('HEALTH_CHECK',   N'SQL Server health check',           'PerInstance',    N'SQL Server instance',
+        ISNULL(NULLIF((SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'), N''), 'CON'), CONVERT(bit, 1), 20),
+    ('PROJECT',        N'Project work',                      'DayRate',        NULL,
+        ISNULL(NULLIF((SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'), N''), 'CON'), CONVERT(bit, 0), 30)
+    ) v (ServiceCode, Name, DefaultBillingMode, UnitNoun, RefPrefix, EarnsAgreementCredit, SortOrder)
+WHERE NOT EXISTS (SELECT 1 FROM dbo.Service s WHERE s.ServiceCode = v.ServiceCode);
+GO
+
+-- Nullable first, which is the rule stated further up this file: a column added NOT NULL with a
+-- default fills every existing row with the default and calls it fact.
+IF COL_LENGTH(N'dbo.Engagement', N'ServiceId') IS NULL
+    ALTER TABLE dbo.Engagement ADD ServiceId int NULL CONSTRAINT FK_Engagement_Service REFERENCES dbo.Service (ServiceId);
+IF COL_LENGTH(N'dbo.Quote', N'ServiceId') IS NULL
+    ALTER TABLE dbo.Quote ADD ServiceId int NULL CONSTRAINT FK_Quote_Service REFERENCES dbo.Service (ServiceId);
+GO
+
+/*--- classify what is already there. Only rows with nothing recorded yet, never a
+      re-classification: run this twice and the second run must change nothing, or a service
+      somebody corrected by hand would be overwritten by the guess it was corrected from. ---*/
+UPDATE e SET ServiceId = s.ServiceId
+FROM dbo.Engagement e
+JOIN dbo.Service s ON s.ServiceCode = CASE WHEN e.EngagementType = 'Monitoring'  THEN 'MOLEHILL_WATCH'
+                                           WHEN e.BillingMode    = 'PerInstance' THEN 'HEALTH_CHECK'
+                                           ELSE 'PROJECT' END
+WHERE e.ServiceId IS NULL;
+
+-- Every quote written so far was a project quote: the form that makes one is called "Project
+-- quote" and there has never been anywhere to say otherwise.
+UPDATE q SET ServiceId = s.ServiceId
+FROM dbo.Quote q JOIN dbo.Service s ON s.ServiceCode = 'PROJECT'
+WHERE q.ServiceId IS NULL;
+GO
+
+-- Per-instance work that never recorded which servers it looked at is called a health check here,
+-- because that is the only thing sold that way, but it cannot be one in any useful sense: the
+-- credit is worked out per server and there are none. Reported rather than blocking - it is a
+-- question about old data, not a reason to stop - using the same "(reported only)" suffix the
+-- 2.8.0 pre-flight uses.
+INSERT #MhBlock (Reason, Detail)
+SELECT N'Per-instance work with no servers recorded, called a health check (reported only)',
+       c.ClientName + N': ' + e.EngagementRef + N' ' + e.Name
+FROM dbo.Engagement e
+JOIN dbo.Client c ON c.ClientId = e.ClientId
+WHERE e.BillingMode = 'PerInstance'
+  AND NOT EXISTS (SELECT 1 FROM dbo.EngagementInstance ei WHERE ei.EngagementId = e.EngagementId);
+GO
+
+IF EXISTS (SELECT 1 FROM #MhBlock WHERE Reason LIKE N'%called a health check (reported only)')
+BEGIN
+    PRINT N' ';
+    PRINT N'*** 2.9.0: some per-instance work has no servers recorded against it. It has been';
+    PRINT N'    classified as a health check, which is the only thing sold that way, but the';
+    PRINT N'    agreement credit cannot be worked out for it until the servers are recorded';
+    PRINT N'    (usp_Engagement_CoverInstance). Nothing is blocked.';
+    DECLARE svc CURSOR LOCAL FAST_FORWARD FOR
+        SELECT Detail FROM #MhBlock WHERE Reason LIKE N'%called a health check (reported only)' ORDER BY Detail;
+    DECLARE @svcDetail nvarchar(1000);
+    OPEN svc;
+    FETCH NEXT FROM svc INTO @svcDetail;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        PRINT N'      - ' + @svcDetail;
+        FETCH NEXT FROM svc INTO @svcDetail;
+    END
+    CLOSE svc; DEALLOCATE svc;
+    PRINT N' ';
+    DELETE FROM #MhBlock WHERE Reason LIKE N'%called a health check (reported only)';
+END
+GO
+
+/*--- tighten, the same way everything above tightens: only while the column is still nullable,
+      only once nothing is unfilled, and only when nothing is blocking. A row left in #MhBlock
+      here is a 2.8.0 block, which means the database is half-migrated and should be left
+      working rather than constrained further. ---*/
+IF NOT EXISTS (SELECT 1 FROM #MhBlock)
+BEGIN
+    IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.Engagement') AND name = N'ServiceId' AND is_nullable = 1)
+       AND NOT EXISTS (SELECT 1 FROM dbo.Engagement WHERE ServiceId IS NULL)
+        ALTER TABLE dbo.Engagement ALTER COLUMN ServiceId int NOT NULL;
+
+    IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.Quote') AND name = N'ServiceId' AND is_nullable = 1)
+       AND NOT EXISTS (SELECT 1 FROM dbo.Quote WHERE ServiceId IS NULL)
+        ALTER TABLE dbo.Quote ALTER COLUMN ServiceId int NOT NULL;
 END
 GO
 
@@ -1951,8 +2119,9 @@ BEGIN
     BEGIN TRAN;
     -- the agreement is a monitoring engagement; both share one reference
     DECLARE @TempRef varchar(30) = ISNULL(@AgreementRef, 'TMP-' + LEFT(CONVERT(varchar(36), NEWID()), 20));
-    INSERT dbo.Engagement (EngagementRef, ClientId, EngagementType, Name, BillingMode, Status, StartDate)
-    VALUES (@TempRef, @ClientId, 'Monitoring', N'Molehill Watch SQL Server support', 'AgreementCycle', 'Active', @StartDate);
+    INSERT dbo.Engagement (EngagementRef, ClientId, EngagementType, Name, BillingMode, Status, StartDate, ServiceId)
+    VALUES (@TempRef, @ClientId, 'Monitoring', N'Molehill Watch SQL Server support', 'AgreementCycle', 'Active', @StartDate,
+            (SELECT ServiceId FROM dbo.Service WHERE ServiceCode = 'MOLEHILL_WATCH'));
     DECLARE @EngagementId int = SCOPE_IDENTITY();
 
     INSERT dbo.Agreement (AgreementRef, ClientId, EngagementId, SignedDate, StartDate, InitialTermMonths, PriceListId, TicketChannel)
@@ -2402,7 +2571,23 @@ BEGIN
     IF @BillingEveryDays IS NOT NULL AND @BillingEveryDays NOT BETWEEN 1 AND 365
     BEGIN RAISERROR(N'@BillingEveryDays must be between 1 and 365 (7 = weekly, 14 = fortnightly, 28 = four-weekly).', 16, 1); RETURN; END
 
-    DECLARE @Prefix varchar(10) = ISNULL(NULLIF(dbo.fn_Setting('ConsultancyRefPrefix'), N''), 'CON');
+    /* Which service this is. There is no parameter for it yet, so it is derived the way every
+       money site used to derive it - per instance means a health check, anything else is project
+       work. The difference is that the guess is made ONCE, here, and written down; everything
+       downstream reads the row instead of guessing again. A service sold by the instance that is
+       not a health check is therefore still mis-named until this takes a @Service, which is the
+       next change: what it can no longer do is quietly earn health-check credit, because that is
+       now a flag on the service rather than a shape the credit goes looking for. */
+    DECLARE @ServiceId int = (SELECT ServiceId FROM dbo.Service
+                              WHERE ServiceCode = CASE WHEN @BillingMode = 'PerInstance' THEN 'HEALTH_CHECK' ELSE 'PROJECT' END);
+    IF @ServiceId IS NULL
+    BEGIN RAISERROR(N'The service catalogue (dbo.Service) is empty, so this work has nothing to be. Re-run the install script.', 16, 1); RETURN; END
+
+    -- the reference series belongs to the service now, so each one can have its own. Both of
+    -- today's consultancy services are seeded with the ConsultancyRefPrefix setting's value, so
+    -- nothing about the numbering changes.
+    DECLARE @Prefix varchar(10) = ISNULL(NULLIF((SELECT RefPrefix FROM dbo.Service WHERE ServiceId = @ServiceId), ''),
+                                         ISNULL(NULLIF(dbo.fn_Setting('ConsultancyRefPrefix'), N''), 'CON'));
     IF @EngagementRef IS NULL
     BEGIN
         DECLARE @Seq int = ISNULL((SELECT MAX(TRY_CONVERT(int, RIGHT(EngagementRef, 4))) FROM dbo.Engagement WHERE EngagementRef LIKE @Prefix + '-%'), 0) + 1;
@@ -2413,10 +2598,10 @@ BEGIN
 
     INSERT dbo.Engagement (EngagementRef, ClientId, EngagementType, Name, BillingMode, DayRate, HourlyRate, OutOfHoursRate,
                            FixedPrice, UnitCount, FirstUnitPrice, ExtraUnitPrice, PriceCap,
-                           DayRounding, BillingEveryDays, PurchaseOrder, Status, StartDate, EndDate, Notes)
+                           DayRounding, BillingEveryDays, PurchaseOrder, Status, StartDate, EndDate, Notes, ServiceId)
     VALUES (@EngagementRef, @ClientId, 'Consultancy', @Name, @BillingMode, @DayRate, @HourlyRate, @OutOfHoursRate,
             @FixedPrice, @UnitCount, @FirstUnitPrice, @ExtraUnitPrice, @PriceCap,
-            @DayRounding, @BillingEveryDays, @PurchaseOrder, 'Active', ISNULL(@StartDate, CAST(dbo.fn_UkNow() AS date)), @EndDate, @Notes);
+            @DayRounding, @BillingEveryDays, @PurchaseOrder, 'Active', ISNULL(@StartDate, CAST(dbo.fn_UkNow() AS date)), @EndDate, @Notes, @ServiceId);
 
     PRINT N'Engagement ' + @EngagementRef + N' created. Log work with usp_Work_Log, then usp_Billing_Run invoices it '
         + CASE WHEN @BillingMode IN ('FixedPrice', 'PerInstance') THEN N'when you mark it complete (usp_Engagement_Complete).'
@@ -3069,8 +3254,12 @@ BEGIN
     DECLARE @ClientId int = (SELECT ClientId FROM dbo.Agreement WHERE AgreementId = dbo.fn_AgreementId(@Client));
     SET @ClientId = ISNULL(@ClientId, (SELECT ClientId FROM dbo.Client WHERE ClientName = @Client));
     IF @ClientId IS NULL BEGIN RAISERROR(N'Client "%s" not found.', 16, 1, @Client); RETURN; END
-    INSERT dbo.Quote (ClientId, TicketId, Title, Scope, EstimatedHours, Price)
-    VALUES (@ClientId, (SELECT TicketId FROM dbo.Ticket WHERE TicketRef = @TicketRef), @Title, @Scope, @EstimatedHours, @Price);
+    -- A quote names the service being quoted for, so that accepting it can create the work without
+    -- asking again. There is no parameter for it yet and every quote so far has been project work,
+    -- which is what the form is called, so that is the default until the quote path takes one.
+    INSERT dbo.Quote (ClientId, TicketId, Title, Scope, EstimatedHours, Price, ServiceId)
+    VALUES (@ClientId, (SELECT TicketId FROM dbo.Ticket WHERE TicketRef = @TicketRef), @Title, @Scope, @EstimatedHours, @Price,
+            (SELECT ServiceId FROM dbo.Service WHERE ServiceCode = 'PROJECT'));
     SELECT * FROM dbo.Quote WHERE QuoteId = SCOPE_IDENTITY();
 END
 GO
@@ -3314,7 +3503,18 @@ RETURN
                ag.AgreementId, ag.StartDate AS AgreementStart, ag.InitialTermMonths
         FROM ag
         JOIN dbo.Engagement e ON e.ClientId = ag.ClientId
-        WHERE e.EngagementType = 'Consultancy' AND e.BillingMode = 'PerInstance'
+        -- What earns credit is a property of the SERVICE, written down when the work was created.
+        -- It used to be inferred from the engagement's type and billing mode, which meant anything
+        -- else ever sold by the server would have earned health-check credit by accident. That is
+        -- the defect this whole version exists to remove.
+        --
+        -- The per-instance and recorded-servers conditions stay, and are not product guesses: the
+        -- credit is a PROPORTION of the fee by server - only the ones the check covered and the
+        -- agreement covers earn anything - so work with no servers recorded against it has nothing
+        -- to take a proportion of. A credit-earning service sold any other way earns nothing here
+        -- and says so through the dashboard, rather than being credited on a guess.
+        JOIN dbo.Service sv ON sv.ServiceId = e.ServiceId
+        WHERE sv.EarnsAgreementCredit = 1 AND e.BillingMode = 'PerInstance'
           AND e.Status <> 'Cancelled' AND e.UnitTotal > 0
           AND EXISTS (SELECT 1 FROM dbo.EngagementInstance ei WHERE ei.EngagementId = e.EngagementId)),
     counted AS (

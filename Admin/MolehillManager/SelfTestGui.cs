@@ -215,6 +215,7 @@ public static partial class SelfTest
         Section("the client list", () => CheckClients(watcher));
         Section("one client's page", () => CheckClientPage(watcher));
         Section("the clients in the tree", CheckClientsInTheTree);
+        Section("the terminal's wiring", CheckTerminalWiring);
         Section("what each node opens", CheckWhatOpens);
         Section("the detail rules", CheckDetailRules);
         Section("the agreement page", () => CheckAgreementPage(watcher));
@@ -883,13 +884,14 @@ public static partial class SelfTest
         var reloads = new List<bool>();
         var went = new List<string>();
         var ran = new List<string>();
-        var handlers = new Dictionary<string, Action>
-        {
-            ["client-new"] = () => ran.Add("client-new"),
-            ["quote-new"] = () => ran.Add("quote-new"),
-            ["agreement-new"] = () => ran.Add("agreement-new"),
-            ["engagement-new"] = () => ran.Add("engagement-new")
-        };
+        // the ids the window really wires for this page, read off its source. Hand-copied, this
+        // list drifts from the window and the page's own gap stops being visible; see the client
+        // page's test for what that cost. The extra two are ones the TERMINAL wires and the window
+        // does not, which is a supported state - the page greys them with a reason.
+        var handlers = new Dictionary<string, Action>();
+        foreach (var id in HandlerIdsIn("Clients").DefaultIfEmpty("client-new")
+                     .Concat(new[] { "quote-new", "agreement-new", "engagement-new" }).Distinct())
+            handlers[id] = () => ran.Add(id);
 
         watcher.Clear();
         ClientsPage? page = null;
@@ -913,9 +915,21 @@ public static partial class SelfTest
         // needing a client you may not have - is what made this screen confusing. In the window a
         // client is a node with a page of their own, so the one thing offered here is the one thing
         // that comes first.
-        Check("and offers only the one thing that comes first: a new client",
-            empty.Actions.Actions.Count == 1 && empty.Actions.ById("client-new")?.Enabled == true,
+        // The rule is about CREATIONS, which is what made this screen confusing: three of them in
+        // one menu, two needing a client you might not have. Stated as a rule rather than as a
+        // count of buttons, so that something which creates nothing - the catalogue, read-only -
+        // can be offered here without the assertion having to be weakened to let it past.
+        Check("and offers only the one creation that comes first: a new client",
+            empty.Actions.ById("client-new")?.Enabled == true
+            && empty.Actions.Actions.Select(a => a.Id)
+                .All(id => id is "client-new" or "services-list"),
             string.Join(", ", empty.Actions.Actions.Select(a => a.Id)));
+        // and nothing on it is greyed for want of a handler, which reads as deliberate on screen
+        var unwiredHere = empty.Actions.Actions
+            .Where(a => !a.Enabled && a.DisabledReason == ClientsPage.NotYet)
+            .Select(a => a.Id).ToList();
+        Check("nothing the client list offers is greyed for want of a handler",
+            unwiredHere.Count == 0, string.Join(", ", unwiredHere));
         Check("the work this list is for is not startable from it",
             empty.Actions.ById("agreement-new") == null && empty.Actions.ById("engagement-new") == null
             && empty.Actions.ById("quote-new") == null,

@@ -130,13 +130,18 @@ public static class ActionRules
     ///   is a work list and nothing else - all four stay, because otherwise the work cannot be
     ///   created at all.
     /// </summary>
+    // "What we sell" is offered whether or not a row is selected, because the catalogue has nothing
+    // to do with which row that is. Read-only: a service is a row in dbo.Service.
     public static MhActionSet NewOnClients(bool clientsReachable = false) => clientsReachable
-        ? Set("Clients", new MhAction("client-new", "New client"))
+        ? Set("Clients",
+            new MhAction("client-new", "New client"),
+            new MhAction("services-list", "What we sell"))
         : Set("Clients",
             new MhAction("client-new", "New client"),
             new MhAction("agreement-new", "New Molehill Watch agreement"),
             new MhAction("engagement-new", "New consultancy engagement"),
-            new MhAction("quote-new", "Project quote"));
+            new MhAction("quote-new", "Project quote"),
+            new MhAction("services-list", "What we sell"));
 
     /// <summary>
     ///   One client's own page: what we could start selling them, and the client's own details.
@@ -187,7 +192,10 @@ public static class ActionRules
         // "New client" is the list's own action and does not depend on what is selected, so it is
         // always last. Starting work for the client is what moves to their page.
         var newClient = new MhAction("client-new", "New client");
-        return clientsReachable ? set.Add(newClient) : set.Add(start, newClient);
+        // The catalogue, for the same reason: it is about the business rather than about any row.
+        // Read-only - a service is a row in dbo.Service and adding one is an INSERT.
+        var services = new MhAction("services-list", "What we sell");
+        return clientsReachable ? set.Add(newClient, services) : set.Add(start, newClient, services);
     }
 
     public static MhActionSet TicketsTab(string? ticketRef) => Ticket(ticketRef);
