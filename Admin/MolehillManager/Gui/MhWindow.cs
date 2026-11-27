@@ -509,6 +509,27 @@ internal sealed class MhWindow : Window
         if (name != null) Form(AdminForms.WeeklyReport(_db, reference, name));
     }
 
+    /// <summary>
+    ///   Start work for a client: ask what we are selling them, then show the form for it. The
+    ///   three-way decision is <see cref="Detail.ServiceStepFor"/>, so the terminal takes the same
+    ///   one and it can be asserted without a window - and with one service on sale the question
+    ///   is not asked at all, because it would have one answer.
+    /// </summary>
+    private void StartWork(string client)
+    {
+        var services = Queries.ServiceChoices(_db);
+        var (step, only) = Detail.ServiceStepFor(services);
+        if (step == ServiceStep.NoServices) { Dialogs.Ask(this, "Start work", Detail.NothingOnSale, "Ok"); return; }
+        var code = only;
+        if (step == ServiceStep.Choose)
+        {
+            var i = Dialogs.Pick(this, $"What are we doing for {client}?", services.Select(s => s.Label).ToList());
+            if (i == null) return;
+            code = services[i.Value].Code;
+        }
+        Form(AdminForms.NewWork(_db, client, code!));
+    }
+
     private string? Picked(IReadOnlyList<string> labels, string title)
     {
         var i = Dialogs.Pick(this, title, labels);
@@ -642,8 +663,7 @@ internal sealed class MhWindow : Window
             (kind, key) => _shell.Go(kind, key),
             new Dictionary<string, Action>
             {
-                ["agreement-new"] = () => Form(AdminForms.NewAgreement(_db)),
-                ["engagement-new"] = () => Form(AdminForms.NewEngagement(_db, client)),
+                ["work-new"] = () => StartWork(client),
                 ["quote-new"] = () => Form(AdminForms.AddQuote(_db, client)),
                 ["client-rates"] = () => Form(AdminForms.ClientRates(_db, client)),
                 ["client-new"] = NewClient

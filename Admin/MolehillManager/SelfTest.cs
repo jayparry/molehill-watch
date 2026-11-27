@@ -1174,7 +1174,11 @@ public static partial class SelfTest
         AdminForms.NewEngagement(db, client), AdminForms.NewInvoice(db), AdminForms.AddInvoiceLine(db, invoice),
         AdminForms.RemoveInvoiceLine(db, invoice, 0, "a line")
     }).Concat(db.Scalar("SELECT TOP (1) PackageRef FROM dbo.PrepaidPackage;") is string pk
-        ? new[] { AdminForms.UpdatePrepaid(db, pk), AdminForms.CancelPrepaid(db, pk) } : Array.Empty<FormSpec>());
+        ? new[] { AdminForms.UpdatePrepaid(db, pk), AdminForms.CancelPrepaid(db, pk) } : Array.Empty<FormSpec>())
+        // One per service on sale, because each one is a DIFFERENT form: NewWork builds its fields
+        // for the service it is given, so "every form lays out and every reader runs" has to mean
+        // every shape this one can take, not just the first.
+        .Concat(Queries.ServiceChoices(db).Select(s => AdminForms.NewWork(db, client, s.Code)));
     }
 
     /// <summary>Fills in and submits every form, exactly as the dialogs do, against a test database.</summary>
@@ -3156,6 +3160,74 @@ public static partial class SelfTest
                                WHERE object_id = OBJECT_ID('dbo.Quote') AND name = 'ServiceId')"),
             r => (string)r! == "0/0/0/0" ? null
                  : $"got {r}; wanted no work and no quote without a service, and both columns NOT NULL");
+
+        /* One way to start work, and the fields on it are the ones that service needs. The old form
+           had eighteen fields with six prices on it, where exactly one applied to whatever was
+           being sold, and you had to know which of two buttons to press before you saw it.
+
+           Fields, not words: what matters is that the price fields for the OTHER modes are absent,
+           because that is what was wrong with the one form. Asserted by name so that renaming a
+           label cannot quietly put a day rate back on a health check's form. */
+        Step("the form for starting work has only the fields that service needs", () =>
+        {
+            string Shape(string code) =>
+                code + ": " + string.Join(" ", AdminForms.NewWork(db, name, code).Fields.Select(f => f.Name));
+            return string.Join("\n       ", new[] { Shape("MOLEHILL_WATCH"), Shape("HEALTH_CHECK"), Shape("PROJECT") });
+        }, s2 =>
+        {
+            var want = string.Join("\n       ", new[]
+            {
+                // the recurring one is an agreement: its terms, and no price fields at all, because
+                // the fees come from the price list and the servers it covers
+                "MOLEHILL_WATCH: StartDate SignedDate PriceListName InitialTermMonths TicketChannel AgreementRef",
+                // sold by the instance: the two unit prices, the count and the cap. No day rate.
+                "HEALTH_CHECK: Name FirstUnitPrice ExtraUnitPrice UnitCount PriceCap StartDate EndDate PurchaseOrder EngagementRef Notes",
+                // by the day: a day rate and rounding. No unit prices and no cap.
+                "PROJECT: Name DayRate OutOfHoursRate DayRounding BillingEveryDays StartDate EndDate PurchaseOrder EngagementRef Notes"
+            });
+            return (string)s2! == want ? null : $"got\n       {s2}\n   wanted\n       {want}";
+        });
+
+        // and the unit noun reaches the labels, which is what lets something else be sold by the
+        // unit without the form calling it a SQL Server instance
+        Step("and the labels name the unit the service is sold by", () =>
+            string.Join(" | ", AdminForms.NewWork(db, name, "SECURITY_REVIEW").Fields
+                .Where(f => f.Name is "FirstUnitPrice" or "UnitCount").Select(f => f.Label)),
+            s2 => (string)s2! == "First SQL Server instance (£) | SQL Server instances covered" ? null
+                  : $"got {s2}");
+
+        /* The form works end to end, through the one way in - and it is the security review rather
+           than the health check on purpose. Both are sold by the instance, so both get the same
+           form; but the old derivation turns anything per-instance into a health check, so only
+           this one can tell whether the form told the database what the work IS or let it guess
+           again. A test that started a health check here would pass either way. */
+        var viaFormRef = $"CSTW-{stamp}";
+        Step("starting work through it creates the work as the service that was picked", () =>
+        {
+            var spec = AdminForms.NewWork(db, name, "SECURITY_REVIEW");
+            Submit(spec, ("Name", "Security review, started the new way"), ("FirstUnitPrice", "900"),
+                   ("StartDate", D(start.AddDays(-20))), ("EngagementRef", viaFormRef));
+            return (string)db.Scalar(@"SELECT s.ServiceCode + '/' + e.BillingMode FROM dbo.Engagement e
+                                       JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                                       WHERE e.EngagementRef = @r", ("@r", viaFormRef))!;
+        }, r => (string)r! == "SECURITY_REVIEW/PerInstance" ? null
+                : $"got {r}; wanted the service the form was built for, billed per instance");
+
+        // and a recurring service goes through the agreement form instead, because the agreement
+        // has to exist before the work can - usp_Engagement_Add refuses the shape outright
+        var viaAgreementRef = $"STW-{stamp}";
+        Step("and starting the recurring one makes an agreement, not a bare engagement", () =>
+        {
+            var spec = AdminForms.NewWork(db, name, "MOLEHILL_WATCH");
+            Submit(spec, ("StartDate", D(start.AddDays(-15))), ("AgreementRef", viaAgreementRef));
+            return (string)db.Scalar(@"SELECT s.ServiceCode + '/' + CONVERT(varchar(10), COUNT(a.AgreementId))
+                                       FROM dbo.Engagement e
+                                       JOIN dbo.Service s ON s.ServiceId = e.ServiceId
+                                       LEFT JOIN dbo.Agreement a ON a.EngagementId = e.EngagementId
+                                       WHERE e.EngagementRef = @r
+                                       GROUP BY s.ServiceCode", ("@r", viaAgreementRef))!;
+        }, r => (string)r! == "MOLEHILL_WATCH/1" ? null
+                : $"got {r}; wanted monitoring work with an agreement behind it");
 
         // The catalogue as the window shows it. Read-only, and off the client list rather than a
         // nav node of its own: a sixth top-level node is a navigation decision, and this one is

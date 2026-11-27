@@ -792,12 +792,17 @@ public static partial class SelfTest
             && page.Summary.Contains("1 open quote(s)") && page.Summary.Contains("on rates of their own"),
             page.Summary);
 
-        // the four things a client can be for, which is what the old box asked in a modal
-        Check("it offers what the client can be for, not what the work can be",
-            page.Actions.ById("agreement-new")?.Enabled == true
-            && page.Actions.ById("engagement-new")?.Enabled == true
+        // One way to start work, not one per product. "New Molehill Watch agreement" and "New
+        // consultancy engagement" side by side meant knowing which of three things you were
+        // selling before you could press anything - and one of them was named after a word the
+        // client never hears. What the service is now decides the form and the fields on it.
+        Check("it offers one way to start work, whatever the work turns out to be",
+            page.Actions.ById("work-new")?.Enabled == true
             && page.Actions.ById("quote-new")?.Enabled == true
             && page.Actions.ById("client-rates")?.Enabled == true,
+            string.Join(", ", page.Actions.Actions.Select(a => a.Id)));
+        Check("and no longer a button per product",
+            page.Actions.ById("agreement-new") == null && page.Actions.ById("engagement-new") == null,
             string.Join(", ", page.Actions.Actions.Select(a => a.Id)));
         Check("and is titled with the client, so the scope of those buttons is plain",
             page.Actions.Title == "Acme Ltd", page.Actions.Title);

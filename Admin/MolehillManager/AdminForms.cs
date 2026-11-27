@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 
 namespace MolehillManager;
 
@@ -891,6 +891,124 @@ public static class AdminForms
                 ("@BillingEveryDays", v.Int("BillingEveryDays")),
                 ("@StartDate", v.Date("StartDate")), ("@EndDate", v.Date("EndDate")),
                 ("@PurchaseOrder", v.Str("PurchaseOrder")), ("@EngagementRef", v.Str("EngagementRef")), ("@Notes", v.Str("Notes")))
+        };
+    }
+
+    /// <summary>
+    ///   Start work for a client, for the service that was chosen. One way in, instead of a button
+    ///   per product - and the fields are the ones this service needs rather than every field any
+    ///   service might need, which is what made the old form eighteen fields with six prices on it
+    ///   where only one ever applied.
+    ///
+    ///   The fields vary at BUILD time, never as the form is filled in: neither front end supports
+    ///   a field appearing or disappearing while you type, and this is the pattern that does not
+    ///   need them to (see AddQuote and OpenTicketFor, which already do it). The cost is that
+    ///   changing your mind about the service means cancelling and starting again, which is the
+    ///   right trade for a question asked once at the start.
+    ///
+    ///   The service therefore also fixes the billing mode. That is a real limit: you cannot sell a
+    ///   health check at a day rate from this form. usp_Engagement_Add still takes any mode, the
+    ///   terminal's Clients tab still has the full form on it, and the price can be changed
+    ///   afterwards - so the escape hatch exists, and a shape that is genuinely wanted twice is a
+    ///   row in dbo.Service rather than a wider form.
+    /// </summary>
+    public static FormSpec NewWork(AdminDb db, string client, string serviceCode)
+    {
+        var service = Queries.Service(db, serviceCode)
+                      ?? throw new FormatException($"There is no service called \"{serviceCode}\".");
+        var name = (string)service["Name"];
+        var mode = (string)service["DefaultBillingMode"];
+        var noun = service["UnitNoun"] as string;
+
+        // A recurring service is an agreement, and an agreement has to exist before the work can -
+        // its billing cycles are what invoice it. So this is usp_Agreement_Create's form, which
+        // makes the agreement and its engagement together. usp_Engagement_Add refuses the shape.
+        if (mode == "AgreementCycle")
+        {
+            var priceLists = new[] { LatestStandard }.Concat(Queries.PriceLists(db)).ToArray();
+            return new FormSpec
+            {
+                Title = $"{name} for {client}",
+                Intro = "Support on a monthly agreement: the terms live with it, and the billing run raises an " +
+                        "invoice for every cycle. Add the servers it covers once it is signed.",
+                Fields =
+                {
+                    Field.Date("StartDate", "Starts", required: true, def: DateTime.Today.ToString("yyyy-MM-dd")),
+                    Field.Date("SignedDate", "Signed on"),
+                    Field.Choice("PriceListName", "Price list", priceLists),
+                    Field.Int("InitialTermMonths", "Initial term (months)",
+                        help: "blank = the price list's term. 6 where a health check fee is being credited"),
+                    Field.Text("TicketChannel", "Ticket channel", help: "blank = the standard e-mail address"),
+                    Field.Text("AgreementRef", "Reference", help: "blank = next number")
+                },
+                Submit = v => CreateAgreement(db, client, v)
+            };
+        }
+
+        var unit = noun ?? "unit";
+        var fields = new List<Field> { Field.Text("Name", "What is it?", required: true, def: name) };
+
+        // only this service's prices. The old form carried all six, whatever was being sold.
+        fields.AddRange(mode switch
+        {
+            "PerInstance" => new[]
+            {
+                Field.Decimal("FirstUnitPrice", $"First {unit} (£)", required: true),
+                Field.Decimal("ExtraUnitPrice", $"Each extra {unit} (£)", help: "blank = the rest are included"),
+                Field.Int("UnitCount", $"{char.ToUpperInvariant(unit[0])}{unit[1..]}s covered",
+                    help: "blank = 1; it follows what you record as covered"),
+                Field.Decimal("PriceCap", "Never more than (£)", help: "blank = no ceiling, however many there are")
+            },
+            "FixedPrice" => new[] { Field.Decimal("FixedPrice", "Agreed price (£)", required: true) },
+            "Hourly" => new[]
+            {
+                Field.Decimal("HourlyRate", "Hourly rate (£)", required: true),
+                Field.Decimal("OutOfHoursRate", "Out-of-hours rate (£/h)", help: "blank = the same rate"),
+                Field.Int("BillingEveryDays", "Invoiced every (days)", help: "blank = 14 (a fortnight)")
+            },
+            _ => new[]
+            {
+                Field.Decimal("DayRate", "Day rate (£)", required: true),
+                Field.Decimal("OutOfHoursRate", "Out-of-hours rate (£/h)", help: "blank = out-of-hours work is billed at the day rate"),
+                Field.Choice("DayRounding", "Rounding", Roundings.Select(r => r.Label).ToArray()),
+                Field.Int("BillingEveryDays", "Invoiced every (days)", help: "blank = 14 (a fortnight)")
+            }
+        });
+
+        fields.AddRange(new[]
+        {
+            Field.Date("StartDate", "Starts", def: DateTime.Today.ToString("yyyy-MM-dd")),
+            Field.Date("EndDate", "Expected to end", help: "blank = open ended"),
+            Field.Text("PurchaseOrder", "Client PO", help: "printed on the invoice"),
+            Field.Text("EngagementRef", "Reference", help: "blank = the next number in this service's series"),
+            Field.Memo("Notes", "Notes")
+        });
+
+        return new FormSpec
+        {
+            Title = $"{name} for {client}",
+            Intro = mode switch
+            {
+                "PerInstance" => $"Sold by the {unit}: a price for the first and a smaller one for each after it. " +
+                                 "Record which ones it covers once it starts, and the price follows the count. Invoiced when you mark it finished.",
+                "FixedPrice" => "One agreed price, invoiced when you mark it finished.",
+                "Hourly" => "Billed by the hour, invoiced every fortnight from the day it starts.",
+                _ => "Billed by the day, invoiced every fortnight from the day it starts."
+            },
+            Fields = fields,
+            Submit = v => db.Proc("dbo.usp_Engagement_Add",
+                ("@Client", client), ("@Name", v.Str("Name")), ("@BillingMode", mode), ("@Service", serviceCode),
+                ("@DayRate", v.Dec("DayRate")), ("@HourlyRate", v.Dec("HourlyRate")), ("@FixedPrice", v.Dec("FixedPrice")),
+                ("@UnitCount", v.Int("UnitCount")), ("@FirstUnitPrice", v.Dec("FirstUnitPrice")),
+                ("@ExtraUnitPrice", v.Dec("ExtraUnitPrice")), ("@PriceCap", v.Dec("PriceCap")),
+                ("@OutOfHoursRate", v.Dec("OutOfHoursRate")),
+                // only the day-rate form has a rounding field, and asking a FormValues for a field
+                // the form does not have gives "", which matches no rounding label at all
+                ("@DayRounding", mode == "DayRate" ? Roundings.First(r => r.Label == v["DayRounding"]).Value : null),
+                ("@BillingEveryDays", v.Int("BillingEveryDays")),
+                ("@StartDate", v.Date("StartDate")), ("@EndDate", v.Date("EndDate")),
+                ("@PurchaseOrder", v.Str("PurchaseOrder")), ("@EngagementRef", v.Str("EngagementRef")),
+                ("@Notes", v.Str("Notes")))
         };
     }
 

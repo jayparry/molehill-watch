@@ -1,4 +1,4 @@
-// What the user can do, decided apart from how it is offered. Nothing here draws anything, nothing
+﻿// What the user can do, decided apart from how it is offered. Nothing here draws anything, nothing
 // here touches a database: every rule below is a function of the selected row, so the whole matrix
 // can be asserted without a screen. The screens turn a set into a menu (terminal) or a row of
 // buttons (GUI) and look each chosen action up by its Id, never by the words on its label.
@@ -149,8 +149,13 @@ public static class ActionRules
     ///   box that appears once after creating them and never again.
     /// </summary>
     public static MhActionSet Client(string clientName, bool hasWork) => Set(clientName,
-        new MhAction("agreement-new", "New Molehill Watch agreement"),
-        new MhAction("engagement-new", "New consultancy engagement"),
+        // One way to start work, which asks what you are selling them rather than making you know
+        // the answer before you can press anything. It replaced a button per product: "New Molehill
+        // Watch agreement" and "New consultancy engagement" side by side, where the second was
+        // named after a word the client never hears and the first was named after one of three
+        // things we sell. What the service is decides which form follows and which fields are on
+        // it, so there is no form with six prices on it where one applies.
+        new MhAction("work-new", "Start work for them"),
         // a quote needs the client and nothing else, which is why it is offered here first of all
         new MhAction("quote-new", "Project quote"),
         new MhAction("client-rates", "Rates for this client"),

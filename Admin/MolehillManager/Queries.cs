@@ -388,6 +388,32 @@ public static class Queries
         """, ("@IncludeEnded", includeEnded));
 
     /// <summary>
+    ///   What is on sale, for the question asked before a piece of work is started. The code comes
+    ///   back with the label because the label is for reading and the code is what the database is
+    ///   told, and two services could be given the same name.
+    /// </summary>
+    public static List<(string Code, string Label)> ServiceChoices(AdminDb db) =>
+        db.Query("""
+            SELECT s.ServiceCode,
+                   s.Name + CASE WHEN s.UnitNoun IS NOT NULL THEN N', by the ' + s.UnitNoun
+                                 WHEN s.DefaultBillingMode = 'AgreementCycle' THEN N', on a monthly agreement'
+                                 ELSE N'' END
+            FROM dbo.Service s
+            WHERE s.Active = 1
+            ORDER BY s.SortOrder, s.Name;
+            """).Rows.Cast<DataRow>().Select(r => ((string)r[0], (string)r[1])).ToList();
+
+    /// <summary>One service's own row, for building the form that sells it.</summary>
+    public static DataRow? Service(AdminDb db, string code)
+    {
+        var t = db.Query("""
+            SELECT ServiceCode, Name, DefaultBillingMode, UnitNoun, EarnsAgreementCredit
+            FROM dbo.Service WHERE ServiceCode = @Code;
+            """, ("@Code", code));
+        return t.Rows.Count == 0 ? null : t.Rows[0];
+    }
+
+    /// <summary>
     ///   The catalogue: what the business sells. Reference data, like the price lists, and the
     ///   place a form will get its choices from once work is started by picking a service rather
     ///   than by picking which of two buttons to press.

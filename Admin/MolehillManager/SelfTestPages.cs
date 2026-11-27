@@ -406,6 +406,17 @@ public static partial class SelfTest
         var (many, nothing) = Detail.WeeklyStepFor(new[] { "SQL01", "SQL02" });
         Check("with several, it is", many == WeeklyStep.Choose && nothing == null, $"{many} / {nothing}");
 
+        // The same three-way branch for starting work, and here for the same reason: a form whose
+        // fields appear and disappear as you fill it in is not something either front end can do,
+        // so the service is asked first and the form is built for the answer.
+        var (noServices, _) = Detail.ServiceStepFor(Array.Empty<(string, string)>());
+        Check("with nothing on sale there is no work to start", noServices == ServiceStep.NoServices, noServices.ToString());
+        var (oneService, onlyCode) = Detail.ServiceStepFor(new[] { ("HEALTH_CHECK", "SQL Server health check") });
+        Check("with one service on sale, which one is not asked",
+            oneService == ServiceStep.TheOnlyOne && onlyCode == "HEALTH_CHECK", $"{oneService} / {onlyCode}");
+        var (several, noCode) = Detail.ServiceStepFor(new[] { ("HEALTH_CHECK", "A"), ("PROJECT", "B") });
+        Check("with several, it is asked", several == ServiceStep.Choose && noCode == null, $"{several} / {noCode}");
+
         Check("no removed contacts, nothing said",
             Detail.RemovedContactsNote(0, false, "pick one") == "", Detail.RemovedContactsNote(0, false, "pick one"));
         Check("one removed reads as one, not \"1 contacts\"",

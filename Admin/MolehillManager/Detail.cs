@@ -20,9 +20,40 @@ public enum WeeklyStep
     Choose
 }
 
+/// <summary>What starting work for a client should do next, given what is on sale.</summary>
+public enum ServiceStep
+{
+    /// <summary>Nothing is on sale, so there is no work to start.</summary>
+    NoServices,
+
+    /// <summary>Exactly one, so asking which would be a question with one answer.</summary>
+    TheOnlyOne,
+
+    /// <summary>Several: ask.</summary>
+    Choose
+}
+
 /// <summary>The agreement and engagement screens, decided apart from how they are drawn.</summary>
 public static class Detail
 {
+    /// <summary>What both front ends say when the catalogue is empty.</summary>
+    public const string NothingOnSale = "Nothing is on sale: add a row to dbo.Service first.";
+
+    /// <summary>
+    ///   Which service a new piece of work is for. The same three-way branch as
+    ///   <see cref="WeeklyStepFor"/>, and here for the same reason: neither front end supports a
+    ///   form whose fields appear and disappear as you fill it in, so "which one?" is asked first
+    ///   and the form that follows is built for the answer. Deciding that here means it can be
+    ///   asserted without a window, and means the window and the terminal cannot drift on it.
+    /// </summary>
+    public static (ServiceStep Step, string? Service) ServiceStepFor(IReadOnlyList<(string Code, string Label)> services) =>
+        services.Count switch
+        {
+            0 => (ServiceStep.NoServices, null),
+            1 => (ServiceStep.TheOnlyOne, services[0].Code),
+            _ => (ServiceStep.Choose, null)
+        };
+
     /// <summary>What both front ends say when there is nothing to report on yet.</summary>
     public const string NoInstancesYet = "Add an instance first.";
 
