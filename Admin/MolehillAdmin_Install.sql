@@ -3366,7 +3366,18 @@ CREATE OR ALTER PROCEDURE dbo.usp_Quote_Decide
     @Reason       nvarchar(400) = NULL,     -- why, when it was declined
     @BillingMode  varchar(20)   = 'FixedPrice',
     @StartDate    date          = NULL,
-    @EngagementRef varchar(30)  = NULL      -- blank = the next CON-0000
+    @EngagementRef varchar(30)  = NULL,     -- blank = the next number in the service's series
+    /* What the work is priced at, for every billing mode except a fixed price. A quote's total is
+       the only figure it carries, and that figure IS the price only when the work is sold at a
+       fixed price: it is not a day rate, and for work sold by the instance it is the whole estate
+       rather than the first one. So those are given here, and refused below if they are missing -
+       which is what made this procedure accept a fixed-price quote and nothing else at all. */
+    @DayRate        decimal(9,2)  = NULL,
+    @HourlyRate     decimal(9,2)  = NULL,
+    @FirstUnitPrice decimal(10,2) = NULL,
+    @ExtraUnitPrice decimal(10,2) = NULL,
+    @UnitCount      int           = NULL,
+    @PriceCap       decimal(10,2) = NULL
 AS
 BEGIN
     SET NOCOUNT, XACT_ABORT ON;
@@ -3386,6 +3397,18 @@ BEGIN
         RETURN;
     END
 
+    /* Accepting at anything but a fixed price needs the figure the work is priced on, and the
+       message says why rather than leaving usp_Engagement_Add to say a parameter is missing - the
+       person here is answering a quote, not adding an engagement, and the reason the quote's own
+       total will not do is the thing worth saying. */
+    DECLARE @Total nvarchar(30) = NCHAR(163) + FORMAT(ISNULL(@Price, 0), 'N2');
+    IF @BillingMode = 'DayRate' AND ISNULL(@DayRate, 0) <= 0
+    BEGIN RAISERROR(N'Accepting %s at a day rate needs @DayRate. The quote says %s, which is what the work comes to, not what a day costs.', 16, 1, @Quote, @Total); RETURN; END
+    IF @BillingMode = 'Hourly' AND ISNULL(@HourlyRate, 0) <= 0
+    BEGIN RAISERROR(N'Accepting %s by the hour needs @HourlyRate. The quote says %s, which is what the work comes to, not what an hour costs.', 16, 1, @Quote, @Total); RETURN; END
+    IF @BillingMode = 'PerInstance' AND ISNULL(@FirstUnitPrice, 0) <= 0
+    BEGIN RAISERROR(N'Accepting %s by the instance needs @FirstUnitPrice, and @ExtraUnitPrice for the ones after it. The quote says %s, which is the whole estate rather than the first server.', 16, 1, @Quote, @Total); RETURN; END
+
     DECLARE @ClientName nvarchar(200) = (SELECT ClientName FROM dbo.Client WHERE ClientId = @ClientId);
     -- The service was chosen when the quote was written, so accepting it asks nothing more. Passed
     -- through rather than re-derived: the whole point of quoting for a named service is that the
@@ -3394,13 +3417,23 @@ BEGIN
                                          JOIN dbo.Service s ON s.ServiceId = q.ServiceId
                                          WHERE q.QuoteId = @QuoteId);
     -- usp_Engagement_Add returns its reference in a result set, which a procedure calling it
-    -- cannot read, so the new row is found by identity instead of by matching on its notes
+    -- cannot read, so the new row has to be found afterwards.
     DECLARE @HighWater int = ISNULL((SELECT MAX(EngagementId) FROM dbo.Engagement), 0);
+    -- only a fixed-price quote's total IS the price; the rest are given above. Worked out into a
+    -- variable because EXEC takes a variable or a constant for a parameter, never an expression.
+    DECLARE @FixedForWork decimal(10,2) = CASE WHEN @BillingMode = 'FixedPrice' THEN @Price END;
     EXEC dbo.usp_Engagement_Add @Client = @ClientName, @Name = @Title, @BillingMode = @BillingMode,
-         @FixedPrice = @Price, @StartDate = @StartDate, @EngagementRef = @EngagementRef,
+         @FixedPrice = @FixedForWork,
+         @DayRate = @DayRate, @HourlyRate = @HourlyRate,
+         @FirstUnitPrice = @FirstUnitPrice, @ExtraUnitPrice = @ExtraUnitPrice,
+         @UnitCount = @UnitCount, @PriceCap = @PriceCap,
+         @StartDate = @StartDate, @EngagementRef = @EngagementRef,
          @Notes = @Quote, @Service = @QuoteService;
+    -- found by the notes it was given and not merely by being the newest row above the high water
+    -- mark: a second INSERT added to usp_Engagement_Add later would make "newest" the wrong row,
+    -- and this quote would be linked to something else entirely.
     DECLARE @EngId int = (SELECT MAX(EngagementId) FROM dbo.Engagement
-                          WHERE EngagementId > @HighWater AND ClientId = @ClientId);
+                          WHERE EngagementId > @HighWater AND ClientId = @ClientId AND Notes = @Quote);
     IF @EngId IS NULL
     BEGIN RAISERROR(N'The work was not created, so %s has been left as it was.', 16, 1, @Quote); RETURN; END
     UPDATE dbo.Quote SET Status = 'Accepted', DecisionDate = @DecisionDate, EngagementId = @EngId

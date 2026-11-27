@@ -1701,6 +1701,87 @@ public static partial class SelfTest
         }, r => (string)r! == "HEALTH_CHECK" ? null
                 : $"got {r}; wanted the quote's own service to carry over, not the one a fixed price suggests");
 
+        /* A quote could only be accepted at a FIXED PRICE. Every other billing mode was refused,
+           because the quote's total was pushed into @FixedPrice whatever was asked for, and
+           usp_Engagement_Add then said the figure it actually needed was missing. That is the
+           flagship product's own path - a health check is sold by the instance - and the commonest
+           consultancy shape, work by the day, as well.
+
+           The quote's total only IS the price when the work is sold at a fixed price. It is not a
+           day rate, and for work sold by the instance it is the whole estate rather than the first
+           server, so those figures are given when the quote is accepted. */
+        Step("a quote can be accepted at any of the four ways work is billed", () =>
+        {
+            string Accept(string mode, params (string, object?)[] prices)
+            {
+                var made = db.Proc("dbo.usp_Quote_Add", ("@Client", name), ("@Title", $"Quoted, billed {mode}"), ("@Price", 1450m));
+                var qr = (string)made.First!.Rows[0]["QuoteRef"];
+                var args = new List<(string, object?)> { ("@Quote", qr), ("@Accepted", true), ("@BillingMode", mode) };
+                args.AddRange(prices);
+                try
+                {
+                    db.Proc("dbo.usp_Quote_Decide", args.ToArray());
+                    // the mode, and whether the quote's total was left sitting on the work as a
+                    // fixed price. It IS the fixed price for one of these four and for none of the
+                    // others, and a stray figure trips no guard in usp_Engagement_Add at all - so
+                    // without this half, pushing the total into @FixedPrice whatever was asked for
+                    // goes unnoticed, which is exactly how the original fault survived.
+                    return (string)db.Scalar(@"SELECT e.BillingMode + '/' + ISNULL(CONVERT(varchar(20), e.FixedPrice), 'none')
+                                               FROM dbo.Quote q
+                                               JOIN dbo.Engagement e ON e.EngagementId = q.EngagementId
+                                               WHERE q.QuoteRef = @q", ("@q", qr))!;
+                }
+                catch (Exception ex) { return "REFUSED: " + AdminDb.Describe(ex).Split('\n')[0]; }
+            }
+            return string.Join(" ", new[]
+            {
+                Accept("FixedPrice"),
+                Accept("DayRate", ("@DayRate", 600m)),
+                Accept("Hourly", ("@HourlyRate", 75m)),
+                Accept("PerInstance", ("@FirstUnitPrice", 1450m), ("@ExtraUnitPrice", 350m), ("@UnitCount", 3))
+            });
+        }, r => (string)r! == "FixedPrice/1450.00 DayRate/none Hourly/none PerInstance/none" ? null
+                : $"got {r}; wanted all four accepted, with the quote's total kept as the price only "
+                + "where the work is sold at a fixed price");
+
+        // and the refusal when the figure is missing says why the quote's own total will not do
+        ExpectError("and accepting one by the instance without a per-instance price says why",
+            () =>
+            {
+                var made = db.Proc("dbo.usp_Quote_Add", ("@Client", name), ("@Title", "Health check, no unit price"), ("@Price", 2150m));
+                db.Proc("dbo.usp_Quote_Decide", ("@Quote", (string)made.First!.Rows[0]["QuoteRef"]),
+                        ("@Accepted", true), ("@BillingMode", "PerInstance"));
+            },
+            "whole estate rather than the first server");
+
+        /* What a client's page is actually given. The procedure returns twelve columns, which is
+           right for everybody's quotes and wrong for one client's page: MhGrid shows every column
+           it is handed, so the client's own name appeared on a page already titled with it, beside
+           columns a still-open quote cannot have a value in.
+
+           The second half is the one that matters longer term. The gui suite builds its own quotes
+           table, and it used to be a tidy five columns that looked nothing like this - so the page
+           could show twelve and every gui test stayed green. Holding the fixture to the real shape
+           here is what stops a fixture being tidier than the thing it stands for. */
+        Step("a client's own page is not given the client's name, or columns an open quote cannot fill", () =>
+        {
+            string Cols(DataTable t) => string.Join(",", t.Columns.Cast<DataColumn>().Select(c => c.ColumnName));
+            var theirs = Cols(Queries.Quotes(db, name, openOnly: true));
+            var everyones = Cols(Queries.Quotes(db));
+            if (theirs.Contains("ClientName")) return "their own page repeats their name: " + theirs;
+            if (theirs.Contains("DecisionDate") || theirs.Contains("Became")) return "open quotes carry decision columns: " + theirs;
+            if (!everyones.Contains("ClientName")) return "the list of everybody's quotes lost the client: " + everyones;
+            return theirs == Cols(SomeQuotes()) ? "" : $"the gui fixture is a different shape:\n       real    {theirs}\n       fixture {Cols(SomeQuotes())}";
+        }, s2 => (string)s2! == "" ? null : (string)s2!);
+
+        // the work a quote became is found by the notes it was given, not by being the newest row
+        Step("the work a quote became is the one carrying its reference", () =>
+            db.Scalar(@"SELECT COUNT(*) FROM dbo.Quote q
+                        JOIN dbo.Engagement e ON e.EngagementId = q.EngagementId
+                        WHERE q.Status = 'Accepted' AND ISNULL(e.Notes, N'') <> q.QuoteRef"),
+            n => (int)n! == 0 ? null
+                 : $"{n} accepted quote(s) linked to work that does not carry their reference");
+
         Step("a declined quote records why",
             () =>
             {

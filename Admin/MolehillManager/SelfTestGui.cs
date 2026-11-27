@@ -866,12 +866,20 @@ public static partial class SelfTest
         return t;
     }
 
+    /// <summary>
+    ///   What the client page is really given: usp_Quote_List's own columns, as Queries.Quotes
+    ///   leaves them for one client's open quotes. It used to be a tidy five-column table invented
+    ///   here, which is why nothing noticed that the page was showing twelve - including the
+    ///   client's own name, on a page titled with it. A fixture that is tidier than the real thing
+    ///   tests the fixture.
+    /// </summary>
     private static DataTable SomeQuotes()
     {
         var t = new DataTable();
-        foreach (var c in new[] { "Quote", "Title", "Status", "Price", "Valid until" })
+        // ClientName is dropped for one client's page, DecisionDate and Became for open quotes
+        foreach (var c in new[] { "QuoteRef", "Title", "Price", "EstimatedHours", "Status", "SentDate", "ExpiresOn", "Ticket", "CreatedAt" })
             t.Columns.Add(c, typeof(string));
-        t.Rows.Add("MQ-0001", "Server health check and performance review", "Draft", "£1,250", null);
+        t.Rows.Add("MQ-0001", "Server health check and performance review", "£1,250", "10.00", "Draft", null, null, null, "20 Nov 2026");
         return t;
     }
 

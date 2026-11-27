@@ -129,9 +129,31 @@ public static class Queries
     public static List<string> ClientNames(AdminDb db) =>
         db.Query("SELECT ClientName FROM dbo.Client ORDER BY ClientName;").Rows.Cast<DataRow>().Select(r => (string)r[0]).ToList();
 
-    /// <summary>Quotes and where each one got to. Nothing read dbo.Quote at all before 2.8.0.</summary>
-    public static DataTable Quotes(AdminDb db, string? clientName = null, bool openOnly = false) =>
-        db.Proc("dbo.usp_Quote_List", ("@Client", clientName), ("@OpenOnly", openOnly)).First ?? new DataTable();
+    /// <summary>
+    ///   Quotes and where each one got to. Nothing read dbo.Quote at all before 2.8.0.
+    ///
+    ///   The procedure returns twelve columns, which is right for a list of everybody's quotes and
+    ///   wrong for one client's page. MhGrid shows every column it is given except the ones named
+    ///   with a leading underscore, so binding the result straight to a grid put the client's own
+    ///   name on a page already titled with it, next to columns that cannot have a value there:
+    ///   a quote still open has not been decided and has not become anything.
+    ///
+    ///   Dropped by what they MEAN rather than by whether they happen to be empty, so the columns
+    ///   do not come and go with the data.
+    /// </summary>
+    public static DataTable Quotes(AdminDb db, string? clientName = null, bool openOnly = false)
+    {
+        var t = db.Proc("dbo.usp_Quote_List", ("@Client", clientName), ("@OpenOnly", openOnly)).First ?? new DataTable();
+        if (clientName != null) Drop(t, "ClientName");
+        if (openOnly) Drop(t, "DecisionDate", "Became");
+        return t;
+    }
+
+    private static void Drop(DataTable t, params string[] columns)
+    {
+        foreach (var c in columns)
+            if (t.Columns.Contains(c)) t.Columns.Remove(c);
+    }
 
     public static List<string> PriceLists(AdminDb db) =>
         db.Query("SELECT Name FROM dbo.PriceList ORDER BY EffectiveFrom DESC, Name;").Rows.Cast<DataRow>().Select(r => (string)r[0]).ToList();
