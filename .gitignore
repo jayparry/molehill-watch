@@ -17,3 +17,6 @@ publish/
 # Molehill Manager settings (server names, encrypted secrets)
 MolehillManager.config.json
 MolehillManager.config.json.bak
+
+# Self-test output from Admin\Invoke-MolehillSelfTests.ps1
+selftest-output/

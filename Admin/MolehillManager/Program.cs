@@ -96,7 +96,12 @@ internal static class Program
         }
 
         // ---------------------------------------------------------------- headless install / upgrade
-        if (installOnly) return Install(config, path, loadProblem);
+        if (installOnly)
+        {
+            var refusal = InstallRefusal(connectionOverride, config.Connection.Database);
+            if (refusal != null) { Console.Error.WriteLine(refusal); return 64; }
+            return Install(config, path, loadProblem);
+        }
 
         // ---------------------------------------------------------------- self-tests (no screen)
         if (selfTest || selfTestWrite)
@@ -109,6 +114,27 @@ internal static class Program
             _ => RunWindow(config, path, existed, forceSetup, loadProblem)
         };
     }
+
+    /// <summary>
+    ///   Why --install will not take a -c, or null when there is nothing to refuse.
+    ///
+    ///   -c is for the self-tests, as --help says. Install works off the config file, so honouring
+    ///   it here would mean rebuilding an AppConfig out of a connection string and its five
+    ///   authentication modes, and nothing does that yet. Taking the flag and ignoring it is the
+    ///   dangerous reading: `--install -c "...Database=a_test_copy..."` installed into the
+    ///   CONFIGURED database instead, which is the live one. A scripted rebuild of a test copy
+    ///   reads as safe and overwrites the books.
+    ///
+    ///   It is a function rather than three lines inside Main so that the rule is asserted instead
+    ///   of trusted. Main's argument handling cannot be reached from a suite without launching the
+    ///   exe, and a guard nothing tests is a guard a later tidy-up removes.
+    /// </summary>
+    internal static string? InstallRefusal(string? connectionOverride, string configuredDatabase) =>
+        connectionOverride == null
+            ? null
+            : "--install installs into the database named in the config file, and -c cannot point it somewhere else.\n"
+              + $"Taking both would have installed into [{configuredDatabase}], not the database in the connection string.\n"
+              + "Use --config to name a different settings file, or install from the app itself.";
 
     private static int Install(AppConfig config, string path, string? loadProblem)
     {

@@ -74,6 +74,18 @@ public static partial class SelfTest
         {
             Step("explicit --config path is used", () => ConfigStore.Resolve(path), r => r == path ? null : r);
 
+            // --install installs into the CONFIGURED database and cannot be pointed elsewhere, so a
+            // -c naming a test copy would have installed over live. See Program.InstallRefusal: the
+            // refusal has to name the database it would really have used, because the whole danger
+            // is that the command reads as though it targets the copy.
+            Check("--install on its own is not refused", Program.InstallRefusal(null, "MolehillAdmin") == null);
+            Step("--install refuses a -c, naming the database it would really have used",
+                 () => Program.InstallRefusal("Server=localhost;Database=MolehillAdmin_pitest;Integrated Security=true", "MolehillAdmin") ?? "",
+                 r => r == "" ? "not refused"
+                      : !r.Contains("[MolehillAdmin]") ? "does not name the configured database: " + r
+                      : r.Contains("pitest") ? "quotes the connection string back, which is the misreading it exists to stop: " + r
+                      : r.Contains("-c") ? null : "does not mention -c: " + r);
+
             var fresh = ConfigStore.Load(path, out var existed);
             Check("no file: first run, server missing", !existed && fresh.Missing().Contains("server"), string.Join(", ", fresh.Missing()));
             Check("no file: output folder defaulted", fresh.OutputFolder == AppConfig.DefaultOutputFolder, fresh.OutputFolder);
