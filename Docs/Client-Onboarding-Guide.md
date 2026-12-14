@@ -1,6 +1,6 @@
 # Molehill Watch – getting started
 
-**Molehill Data Services** · jay@jayparry.co.uk · molehilldataservices.com
+**Molehill Data Services** · james.parry@molehilldataservices.com
 
 Welcome to the Molehill Watch SQL Server Support Package. This guide explains what we need from you, what we install on your SQL Servers and how to raise a support ticket.
 
@@ -11,7 +11,7 @@ Welcome to the Molehill Watch SQL Server Support Package. This guide explains wh
 Please send or arrange the following. Onboarding and your first weekly report start once these are in place.
 
 - [ ] **A named point of contact** for support ticket queries (name, e-mail, phone)
-- [ ] **An agreed channel for raising tickets.** The default is e-mail to jay@jayparry.co.uk.
+- [ ] **An agreed channel for raising tickets.** The default is e-mail to james.parry@molehilldataservices.com.
 - [ ] **Remote access** to each covered SQL Server, e.g. VPN, Azure Bastion or another agreed method
 - [ ] **SSMS access** to each covered instance. A jump box with SQL Server Management Studio is preferred; SSMS on each server with RDP access is also fine.
 - [ ] **An account for Molehill Data Services.** A Windows/AD account is preferred, e.g. `YOURDOMAIN\svc-molehill`. If your servers aren't joined to a domain or Entra ID, a SQL login is fine. The installer can create it for you (see section 3), but SQL Server must allow "SQL Server and Windows Authentication mode".

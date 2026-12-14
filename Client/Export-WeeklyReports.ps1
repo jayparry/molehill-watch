@@ -79,7 +79,7 @@ function Page([string]$Title, [string]$Body) {
     "<html><head><meta charset=`"utf-8`" /><title>$(Enc $Title)</title><style>$css</style></head><body><div class=`"wrap`">" +
     "<div class=`"hero`"><div class=`"brand`">Molehill Watch</div><div class=`"tag`">Catching molehills before they're mountains</div>" +
     "<div class=`"meta`">$(Enc $Title) &#183; exported $(Get-Date -Format 'dd MMM yyyy HH:mm')</div></div>$Body" +
-    "<p class=`"note`" style=`"margin-top:30px`">Molehill Data Services &#183; jay@jayparry.co.uk &#183; molehilldataservices.com</p></div></body></html>"
+    "<p class=`"note`" style=`"margin-top:30px`">Molehill Data Services &#183; james.parry@molehilldataservices.com</p></div></body></html>"
 }
 
 if ($UpdatePatchReference) {

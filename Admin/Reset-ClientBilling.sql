@@ -1,7 +1,7 @@
 /*
 ===============================================================================
  Molehill Admin - reset billing for one client
- Molehill Data Services  -  jay@jayparry.co.uk
+ Molehill Data Services  -  james.parry@molehilldataservices.com
 -------------------------------------------------------------------------------
  Puts a client back to "billing has never run": removes their invoices, invoice
  lines and billing cycles, releases their logged time, and gives back any

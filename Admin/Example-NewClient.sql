@@ -32,7 +32,7 @@ EXEC dbo.usp_Agreement_Create
      @ClientName    = N'Example Widgets Ltd',
      @StartDate     = '2026-10-01',
      @SignedDate    = '2026-09-20',
-     @TicketChannel = N'E-mail to jay@jayparry.co.uk (subject starting "Molehill ticket")';
+     @TicketChannel = N'E-mail to james.parry@molehilldataservices.com (subject starting "Molehill ticket")';
 
 DECLARE @Client nvarchar(200) = N'Example Widgets Ltd';   -- client name or agreement ref (e.g. MWA-0001) both work
 

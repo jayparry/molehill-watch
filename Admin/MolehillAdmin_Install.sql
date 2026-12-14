@@ -2,7 +2,7 @@
 ===============================================================================
  Molehill Watch - SQL Server Support Package
  Molehill Admin: clients, engagements, tickets, time and billing  Version 2.9.0
- Molehill Data Services  -  jay@jayparry.co.uk  -  molehilldataservices.com
+ Molehill Data Services  -  james.parry@molehilldataservices.com
 -------------------------------------------------------------------------------
  Runs on YOUR OWN SQL Server (Express is fine), not on client servers.
  Requires SQL Server 2017 or later.
@@ -1225,7 +1225,7 @@ INSERT dbo.Setting (Name, Value, Description)
 SELECT v.Name, v.Value, v.Description
 FROM (VALUES
     ('BusinessName',        N'Molehill Data Services',         N'Shown on invoices and the dashboard.'),
-    ('BusinessEmail',       N'jay@jayparry.co.uk',             N'Shown on invoices.'),
+    ('BusinessEmail',       N'james.parry@molehilldataservices.com', N'Shown on invoices.'),
     ('BusinessWebsite',     N'molehilldataservices.com',       N'Shown on invoices.'),
     ('BusinessAddress',     N'',                               N'Your postal address for invoices.'),
     ('PaymentDetails',      N'',                               N'Bank / payment details printed on invoices, one per line as "Label: value" (account name, sort code, account number, bank).'),
@@ -2098,7 +2098,7 @@ CREATE OR ALTER PROCEDURE dbo.usp_Agreement_Create
     @ClientName    nvarchar(200),
     @StartDate     date,
     @SignedDate    date          = NULL,
-    @TicketChannel nvarchar(300) = N'E-mail to jay@jayparry.co.uk',
+    @TicketChannel nvarchar(300) = N'E-mail to james.parry@molehilldataservices.com',
     @AgreementRef  varchar(30)   = NULL,     -- default MWA-0001 style
     @PriceListName nvarchar(100) = NULL,     -- default: latest standard price list effective at the start date
     @InitialTermMonths int       = NULL      -- default: the price list's term. 6 for a health-check credit deal,

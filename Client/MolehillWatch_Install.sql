@@ -2,7 +2,7 @@
 ===============================================================================
  Molehill Watch - SQL Server Support Package
  Client monitoring install script                               Version 1.0.0
- Molehill Data Services  -  jay@jayparry.co.uk  -  molehilldataservices.com
+ Molehill Data Services  -  james.parry@molehilldataservices.com
 -------------------------------------------------------------------------------
  Installs, on ONE SQL Server instance:
    * the "mw" schema (settings, collected history, weekly reports) in the
@@ -1956,7 +1956,7 @@ td.key{font-weight:600;width:28%;background:#FAF9F9}
 
     SET @Tail = @Tail + N'<div class="foot">This is a high-level operational review provided under the Molehill Watch SQL Server Support Package. It is not a full SQL Server health check or performance tuning exercise.<br />'
             + N'Generated ' + mw.fn_Date(@Now) + N' by Molehill Watch on ' + mw.fn_Html(@Instance) + N'. Report #' + CONVERT(nvarchar(10), @ReportId) + N'.<br />'
-            + N'Molehill Data Services &#183; jay@jayparry.co.uk &#183; molehilldataservices.com</div></div></body></html>';
+            + N'Molehill Data Services &#183; james.parry@molehilldataservices.com</div></div></body></html>';
 
     DECLARE @HtmlFull nvarchar(max) = @H + @QHead + ISNULL(@QFull, @Empty) + @QFoot + @Tail;
     UPDATE mw.WeeklyReport SET Html = @HtmlFull WHERE ReportId = @ReportId;
