@@ -391,7 +391,15 @@ public static partial class SelfTest
 
             var cs = Step("start-up asks, saves and connects (with no console of any kind)",
                 () => Startup.Connect(prompts, config, path, existed, forceSetup: false, loadFailed: false),
-                r => r != null ? null : "gave up: " + (prompts.Refused ?? prompts.Trail));
+                r => r != null ? null : "gave up: " + (prompts.InstallRefused ?? prompts.Refused ?? prompts.Trail));
+
+            // This suite points at the REAL configured database, so it is the one place a self test
+            // could install over production. It never will now - ScriptedPrompts refuses unless a
+            // test opts in - but if the script is ever ahead of that database, start-up offers an
+            // upgrade and everything below this line fails for reasons that look unrelated. Said
+            // plainly here so the next person reads one sentence instead of debugging six failures.
+            Check("the configured database is current, so no install was offered",
+                prompts.InstallRefused == null, prompts.InstallRefused ?? "");
             Check("settings screen said what was missing", prompts.Why?.Contains("server") == true, prompts.Why ?? "(never asked)");
             Check("settings screen was handed what the file already said",
                 prompts.Offered?.Database == "MolehillAdmin" && prompts.Offered?.Server == "" && prompts.Offered?.Authentication == "Windows",
@@ -480,6 +488,20 @@ public static partial class SelfTest
             var installable = Bad(d => d.Database = absent.Connection.Database);
             Check("settings for a database that could be created are not treated as a failure to connect",
                 installable.Verdict == SaveVerdict.CanInstall, $"{installable.Verdict} {installable.Database?.Message}");
+
+            // The guard that stops a self test installing over a real database, proved rather than
+            // assumed. The database named here does not exist and must stay that way: if the
+            // refusal ever stops working, this is what notices, instead of a client's books.
+            var wouldInstall = new ScriptedPrompts();
+            var neverTouch = new AppConfig { Connection = { Server = server, Database = "MolehillAdmin_never_touched", Authentication = "Windows" } };
+            var refusal = wouldInstall.RunInstall(neverTouch, out var noMessages);
+            Check("a self test cannot install unless it says so", refusal != null, refusal ?? "(it went ahead and installed)");
+            Check("the refusal names the database it stopped at",
+                refusal?.Contains("MolehillAdmin_never_touched") == true, refusal ?? "");
+            Check("and nothing came back from it", noMessages.Count == 0, string.Join("; ", noMessages));
+            Check("the refusal is readable afterwards", wouldInstall.InstallRefused == refusal, wouldInstall.InstallRefused ?? "(not recorded)");
+            Check("the database it refused still does not exist",
+                AdminInstaller.Inspect(neverTouch).State == DbState.DatabaseMissing, AdminInstaller.Inspect(neverTouch).Message);
 
             var quit = new ScriptedPrompts { Answer = (_, _) => 2 };          // "Quit"
             Check("Quit at the install offer creates nothing",
@@ -605,8 +627,14 @@ public static partial class SelfTest
 
         // a person who says yes to installing and fills the business name in. No console, no driver:
         // Fill is left null, so the settings screen opening at all would end the run and fail the step.
+        //
+        // MayInstall is the opt-in that lets this suite actually install. It is the ONLY suite that
+        // should have it: every database it touches is a MolehillAdmin_selftest_* of its own making,
+        // named a few lines above and dropped at the end. Everywhere else the refusal stands, so a
+        // test run can never install over a database somebody is using.
         var prompts = new ScriptedPrompts
         {
+            MayInstall = true,
             FillForm = spec =>
             {
                 var v = spec.NewValues();
@@ -3395,9 +3423,28 @@ internal sealed class ScriptedPrompts : IStartupPrompts
         return tried.Worked ? value : null;
     }
 
+    /// <summary>
+    /// Whether this script is allowed to actually install. FALSE, and deliberately so.
+    /// RunInstall installs into whatever database the config names, and the setup suite's config
+    /// names the REAL one. With no scripted Answer, Choose picks the FIRST button, and for a
+    /// start-up prompt the first button is "Create and install" or "Upgrade" - so a self test
+    /// could upgrade production simply by being run while the script was ahead of it. That is how
+    /// an upgrade once reached live by accident. A test that means to install says so.
+    /// </summary>
+    public bool MayInstall;
+
+    /// <summary>Set when an install was asked for and refused, so a test can say why it stopped.</summary>
+    public string? InstallRefused { get; private set; }
+
     public int Choose(string title, string message, params string[] buttons)
     {
         Seen.Add(title);
+        // Asked again after a refusal: quit rather than answer the same way and loop for ever.
+        if (InstallRefused != null)
+        {
+            var quit = Array.IndexOf(buttons, "Quit");
+            if (quit >= 0) return quit;
+        }
         return Answer?.Invoke(title, message) ?? 0;
     }
 
@@ -3406,6 +3453,14 @@ internal sealed class ScriptedPrompts : IStartupPrompts
     public string? RunInstall(AppConfig config, out List<string> messages)
     {
         messages = new List<string>();
+        if (!MayInstall)
+        {
+            InstallRefused = $"A self test was about to install or upgrade [{config.Connection.Database}] on "
+                           + $"{config.Connection.Server}. Refused: set MayInstall on the ScriptedPrompts if that "
+                           + "is genuinely what the test is for. If this is the setup suite, the configured "
+                           + "database is behind the script and wants upgrading deliberately, not by a test run.";
+            return InstallRefused;
+        }
         try { messages = AdminInstaller.Install(config); return null; }
         catch (Exception ex) { return ex is InvalidOperationException ? ex.Message : AdminDb.Describe(ex); }
     }
