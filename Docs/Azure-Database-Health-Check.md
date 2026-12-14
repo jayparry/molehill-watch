@@ -14,7 +14,7 @@ instance in that sense, which is exactly why this one exists.
 
 ## The short version
 
-One database user, in no privileged role, with **two permissions**. No `db_owner`, no
+One database user, in no privileged role, with **three grants**. No `db_owner`, no
 `db_datareader`, no fixed role of any kind, and no ability to read your application data.
 
 ```sql
@@ -22,12 +22,42 @@ CREATE USER [mds_review] WITH PASSWORD = '...';   -- or FROM EXTERNAL PROVIDER f
 
 GRANT VIEW DATABASE STATE TO [mds_review];
 GRANT VIEW DEFINITION     TO [mds_review];
+GRANT SELECT ON sys.sql_expression_dependencies TO [mds_review];
 
--- No role membership. No SELECT. Stop here.
+-- No role membership. No SELECT on any table of yours. Stop here.
 ```
 
 That is less than the account used for Molehill Watch monitoring, and less than the estate health
 check asks for.
+
+The third grant is on **one system catalog view**, not on any of your data. It is needed because
+`sys.sql_expression_dependencies` requires `SELECT` in its own right, on top of `VIEW DEFINITION`,
+and without it the two checks that find code referring to objects that no longer exist cannot run.
+If you would rather not grant it, the review still works and says in grid 4 that those two checks
+were skipped.
+
+### What each grant actually buys
+
+Not taken from documentation. Measured, by building a login with nothing at all and granting one
+permission at a time (`Tools\Test-HealthCheckPermissions.ps1`):
+
+| Granted, cumulatively | Checks that run | What that grant adds |
+|---|---:|---|
+| nothing at all | 5 | the database settings, and empty schemas |
+| `VIEW DEFINITION` | 18 | every code check, `sp_` naming, generated constraint names, sequences |
+| `VIEW DATABASE STATE` | 63 | all of structure, indexing, keys and data types |
+| `SELECT` on `sys.sql_expression_dependencies` | 65 | modules referring to objects that are not there |
+| plus a server-level performance grant | 66 | the missing-index suggestions |
+
+At no level does the review fail. A permission that is not granted costs that check and says so in
+grid 4; it never costs the run.
+
+**The last row is a platform difference and is listed for honesty.** That measurement was taken on
+SQL Server, where the missing-index DMVs need `VIEW SERVER PERFORMANCE STATE`. Azure SQL Database
+has no server to have state, and documents those same DMVs as needing only `VIEW DATABASE STATE`,
+so the three grants above should cover everything. That last point is the one thing in this
+document taken from Microsoft's documentation rather than from our own testing, and we will
+confirm it on the first database we are pointed at.
 
 ## What it looks at
 

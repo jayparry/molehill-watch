@@ -112,6 +112,26 @@ END
 DECLARE @StartedAt datetime2(3) = SYSUTCDATETIME();
 DECLARE @DbCollation nvarchar(128) = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation'));
 
+-- Temp tables live for the whole SESSION, not the batch, so pressing F5 a second time in the same
+-- SSMS window would otherwise fail with "There is already an object named '#Check' in the
+-- database" - which is the most likely second thing anybody does with this script.
+IF OBJECT_ID('tempdb..#Check')       IS NOT NULL DROP TABLE #Check;
+IF OBJECT_ID('tempdb..#Finding')     IS NOT NULL DROP TABLE #Finding;
+IF OBJECT_ID('tempdb..#NotChecked')  IS NOT NULL DROP TABLE #NotChecked;
+IF OBJECT_ID('tempdb..#Obj')         IS NOT NULL DROP TABLE #Obj;
+IF OBJECT_ID('tempdb..#Col')         IS NOT NULL DROP TABLE #Col;
+IF OBJECT_ID('tempdb..#Idx')         IS NOT NULL DROP TABLE #Idx;
+IF OBJECT_ID('tempdb..#TableIdx')    IS NOT NULL DROP TABLE #TableIdx;
+IF OBJECT_ID('tempdb..#IdxUse')      IS NOT NULL DROP TABLE #IdxUse;
+IF OBJECT_ID('tempdb..#IdxOp')       IS NOT NULL DROP TABLE #IdxOp;
+IF OBJECT_ID('tempdb..#IdxPhys')     IS NOT NULL DROP TABLE #IdxPhys;
+IF OBJECT_ID('tempdb..#PhysQueue')   IS NOT NULL DROP TABLE #PhysQueue;
+IF OBJECT_ID('tempdb..#Sample')      IS NOT NULL DROP TABLE #Sample;
+IF OBJECT_ID('tempdb..#SampleQueue') IS NOT NULL DROP TABLE #SampleQueue;
+IF OBJECT_ID('tempdb..#Named')       IS NOT NULL DROP TABLE #Named;
+IF OBJECT_ID('tempdb..#Mod')         IS NOT NULL DROP TABLE #Mod;
+IF OBJECT_ID('tempdb..#Inline')      IS NOT NULL DROP TABLE #Inline;
+
 -- ======================================================= CHECK CATALOGUE ====
 -- Every check is declared here once: its weight, what class of thing it is, and how far it can be
 -- trusted. Collectors below reference a code and nothing else, so weights change in one place and
@@ -223,7 +243,12 @@ CREATE TABLE #Finding (
 );
 
 CREATE TABLE #NotChecked (
-    CheckCode varchar(12)   NOT NULL,
+    -- Wide enough for the collector labels, not just the seven-character check codes. It was
+    -- varchar(12), and '(index activity)' is sixteen. That only ever gets inserted when a
+    -- permission is refused, so the error handler crashed precisely when it was needed, and took
+    -- the whole run with it instead of reporting one missing check. Found by running the script
+    -- as a user holding only the two permissions the client document asks for.
+    CheckCode varchar(40)   NOT NULL,
     Reason    nvarchar(max) NOT NULL
 );
 
@@ -1041,7 +1066,7 @@ END CATCH
 IF ISNULL(@CounterDays, -1) < @MinCounterDays
     INSERT #NotChecked (CheckCode, Reason)
     SELECT v.Code, N'The usage counters are only ' +
-           ISNULL(CAST(@CounterDays AS nvarchar(10)), N'an unknown number of') + N' day(s) old, which is ' +
+           ISNULL(CAST(@CounterDays AS nvarchar(30)), N'an unknown number of') + N' day(s) old, which is ' +
            N'under the ' + CAST(@MinCounterDays AS nvarchar(10)) + N' days this check needs to mean ' +
            N'anything. Every index looks unread on a database that has just come online. Lower ' +
            N'@MinCounterDays only if you know the counters cover a full business cycle.'
@@ -2224,7 +2249,7 @@ END CATCH
 -- age of those counters for the same reason the index checks are.
 IF ISNULL(@CounterDays, -1) < @MinCounterDays
     INSERT #NotChecked (CheckCode, Reason)
-    VALUES ('OLD-004', N'The usage counters are only ' + ISNULL(CAST(@CounterDays AS nvarchar(10)), N'an unknown number of') +
+    VALUES ('OLD-004', N'The usage counters are only ' + ISNULL(CAST(@CounterDays AS nvarchar(30)), N'an unknown number of') +
             N' day(s) old, which is under @MinCounterDays. Every table looks untouched on a database ' +
             N'that has just come online.');
 
