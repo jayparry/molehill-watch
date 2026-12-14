@@ -191,6 +191,43 @@ if ($notRun.Rows.Count) {
 }
 
 # ---------------------------------------------------------------------------------------------
+# The HTML report. Built by string concatenation in T-SQL, which is exactly where a document
+# silently loses its second half: a chain of string literals is typed nvarchar(4000) however long
+# it is, and assigning it to an nvarchar(max) variable does not undo the truncation. That happened,
+# and the only reason it was noticed is that the file was opened and looked at. These assertions
+# are cheaper than looking every time.
+# ---------------------------------------------------------------------------------------------
+if ($ds.Tables.Count -ge 6 -and $ds.Tables[5].Rows.Count -eq 1) {
+    $html = [string]$ds.Tables[5].Rows[0]['HTML report']
+    $said = [int]$ds.Tables[5].Rows[0]['Characters']
+    $problems = @()
+    if (-not $html.StartsWith('<!doctype html>'))  { $problems += 'does not start with a doctype' }
+    if (-not $html.TrimEnd().EndsWith('</html>'))  { $problems += 'does not end with </html>' }
+    if ($html.Length -ne $said)                    { $problems += "is $($html.Length) long but reports $said" }
+    foreach ($t in 'div', 'table', 'p', 'h2') {
+        $o = ([regex]::Matches($html, "<$t[ >]")).Count
+        $cl = ([regex]::Matches($html, "</$t>")).Count
+        if ($o -ne $cl) { $problems += "$o <$t> against $cl </$t>" }
+    }
+    # every finding in grid 3 must appear in the document, or the report is quietly shorter
+    # than the grid it claims to present
+    $missing = @($findings | Where-Object { $html.IndexOf([string]$_['Check']) -lt 0 } |
+                 ForEach-Object { $_['Check'] } | Sort-Object -Unique)
+    if ($missing.Count) { $problems += "check(s) missing from the document: $($missing -join ', ')" }
+
+    if ($problems.Count) {
+        $fail = $true
+        Write-Host '  FAIL  the HTML report is malformed:' -ForegroundColor Red
+        $problems | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
+    } else {
+        Write-Host ("  PASS  HTML report well formed, {0:N0} characters, every check present" -f $html.Length) -ForegroundColor Green
+    }
+} else {
+    $fail = $true
+    Write-Host '  FAIL  no HTML report was produced' -ForegroundColor Red
+}
+
+# ---------------------------------------------------------------------------------------------
 # Second pass: metadata only, as it runs against a client database. The three sampling checks must
 # now appear in the not-checked grid, explaining themselves, rather than quietly producing nothing.
 # A check that vanishes without a word is indistinguishable from a database with no problems.

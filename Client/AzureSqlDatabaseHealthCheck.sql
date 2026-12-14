@@ -24,6 +24,16 @@
      3  Findings            the report, worst first - this is the one to read
      4  Not checked         anything that could not be reviewed, and why
      5  Fix scripts         generated statements, to READ before running
+     6  HTML report         the whole thing as a document, to send to someone
+
+ GETTING THE HTML REPORT OUT OF SSMS
+   Grid 6 is one cell holding a complete HTML document. SSMS truncates a grid
+   cell at 65,535 characters by default, which a real report will exceed, so
+   either raise it (Tools > Options > Query Results > SQL Server > Results to
+   Grid > Maximum Characters Retrieved: 2000000, then open a NEW query window)
+   or run Tools\Save-HealthCheckReport.ps1, which runs this and writes the
+   file for you. The grid itself always shows the length, so you can tell at a
+   glance whether what you copied is the whole thing.
 
  WHAT IT NEEDS
    VIEW DATABASE STATE and VIEW DEFINITION in this database. That is all, and
@@ -77,6 +87,9 @@ DECLARE @MaxIndexesForPhysical int = 300;   -- the one expensive call in the scr
 DECLARE @PhysicalStatsMode varchar(10) = 'LIMITED';  -- 'SAMPLED' also measures how full the pages
                                             -- actually are, which is what proves a fill factor is
                                             -- wasting space. It reads more, so it is not default.
+DECLARE @HtmlReport bit = 1;        -- 1 adds a sixth result set holding a complete, self-contained
+                                    -- HTML report: the thing you send a client. Save the cell as
+                                    -- .html. See the note on SSMS truncation in the header.
 DECLARE @RunAnyway bit = 0;         -- TESTING ONLY. 1 runs this on a non-Azure instance. The
                                     -- Azure-specific checks are then skipped, not guessed.
 
@@ -2879,3 +2892,206 @@ SELECT  [Impact]     = f.Impact,
 FROM #Finding f
 WHERE f.FixScript IS NOT NULL
 ORDER BY f.Impact DESC, f.CheckCode, f.ObjectName;
+
+-- ========================================================= RESULT SET 6 =====
+-- The same findings as a document rather than a grid: one self-contained HTML file with no
+-- external stylesheet, no script and no image, so it survives being e-mailed and opens anywhere.
+-- It deliberately matches Get-AzureSqlDatabaseReport.ps1, because a client who receives both
+-- should not be able to tell they were written at different times by different means.
+
+IF @HtmlReport = 1
+BEGIN
+    -- Encoded once, here, rather than four times inside the string building below. There is no
+    -- function to call: this script creates nothing permanent, so the REPLACE chain is written out.
+    CREATE TABLE #Enc (
+        FindingId int NOT NULL PRIMARY KEY,
+        Impact int NOT NULL, Class varchar(12) NOT NULL, Confidence varchar(8) NOT NULL,
+        CheckCode varchar(12) NOT NULL, Category varchar(40) NOT NULL,
+        Title nvarchar(400) NULL, ObjectName nvarchar(1200) NULL,
+        Detail nvarchar(max) NULL, Evidence nvarchar(max) NULL,
+        Recommendation nvarchar(max) NULL, FixScript nvarchar(max) NULL
+    );
+
+    INSERT #Enc (FindingId, Impact, Class, Confidence, CheckCode, Category, Title, ObjectName,
+                 Detail, Evidence, Recommendation, FixScript)
+    SELECT f.FindingId, f.Impact, c.Class, c.Confidence, f.CheckCode, c.Category,
+           REPLACE(REPLACE(REPLACE(c.Title,            N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
+           REPLACE(REPLACE(REPLACE(f.ObjectName,       N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
+           REPLACE(REPLACE(REPLACE(f.Detail,           N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
+           REPLACE(REPLACE(REPLACE(f.Evidence,         N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
+           REPLACE(REPLACE(REPLACE(f.Recommendation,   N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
+           REPLACE(REPLACE(REPLACE(f.FixScript,        N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;')
+    FROM #Finding f
+    JOIN #Check c ON c.CheckCode = f.CheckCode
+    WHERE (@IncludeInfo = 1 OR c.Class <> 'Info');
+
+    DECLARE @Band3 varchar(10) = CASE WHEN @Score >= 85 THEN 'green' WHEN @Score >= 70 THEN 'amber' ELSE 'red' END;
+    DECLARE @Actions int  = (SELECT COUNT(*) FROM #Enc WHERE Class = 'Action');
+    DECLARE @Warns int    = (SELECT COUNT(*) FROM #Enc WHERE Class = 'Warning');
+    DECLARE @Infos int    = (SELECT COUNT(*) FROM #Enc WHERE Class = 'Info');
+    DECLARE @NowText nvarchar(40) = CONVERT(nvarchar(20), @StartedAt, 120) + N' UTC';
+
+    -- @H starts EMPTY and everything is appended to it. That is not a style choice. A chain of
+    -- string literals is typed nvarchar(4000) however long it is, and assigning the result to an
+    -- nvarchar(max) variable does not rescue it: the truncation has already happened. Building
+    -- the first block as one big literal cut the document off mid-word at exactly 4,000
+    -- characters and then appended the rest after the stump. Appending to a max variable makes
+    -- every expression max, because one operand already is.
+    DECLARE @H nvarchar(max) = N'';
+    SET @H = @H +
+N'<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Database design review - ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</title><style>
+body{margin:0;background:#F4F2F1;font-family:"Segoe UI",Arial,sans-serif;color:#231F20;font-size:14px;line-height:1.5}
+.wrap{max-width:1040px;margin:0 auto;padding:24px}
+.hero{background:#231F20;color:#FFFFFF;padding:28px 32px}
+.brand{font-size:28px;font-weight:700;letter-spacing:-0.01em}
+.tag{color:#44C8F5;font-size:14px}
+.hero h1{font-size:20px;margin:20px 0 4px;font-weight:600}
+.meta{color:#BFBBBA;font-size:13px}
+.rag{display:inline-block;margin-top:16px;padding:8px 16px;font-weight:700;font-size:15px}
+.rag-red{background:#D64545;color:#FFFFFF}.rag-amber{background:#F2A93B;color:#231F20}.rag-green{background:#3FA66B;color:#FFFFFF}
+h2{font-size:18px;border-bottom:3px solid #44C8F5;padding-bottom:6px;margin:34px 0 12px}
+h3{font-size:15px;margin:26px 0 8px;color:#55504F;text-transform:uppercase;letter-spacing:.08em}
+table{width:100%;border-collapse:collapse;background:#FFFFFF;font-size:13px;margin-bottom:10px}
+th{background:#231F20;color:#FFFFFF;text-align:left;padding:8px 10px;font-weight:600}
+td{padding:7px 10px;border-bottom:1px solid #E2DEDD;vertical-align:top}
+td.num{text-align:right;white-space:nowrap}
+.f{background:#FFFFFF;border-left:5px solid #E2DEDD;margin-bottom:12px;padding:12px 16px}
+.f.action{border-left-color:#D64545}.f.warning{border-left-color:#F2A93B}.f.info{border-left-color:#44C8F5}
+.f .top{display:flex;flex-wrap:wrap;gap:10px;align-items:baseline}
+.imp{display:inline-block;min-width:34px;text-align:center;font-weight:700;padding:2px 6px;background:#231F20;color:#FFFFFF}
+.f.action .imp{background:#D64545}.f.warning .imp{background:#F2A93B;color:#231F20}.f.info .imp{background:#44C8F5;color:#231F20}
+.f .what{font-weight:700;font-size:15px}
+.f .obj{font-family:Consolas,monospace;font-size:12.5px;color:#55504F;word-break:break-word}
+.f .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:#7A7473;font-weight:700;margin-top:10px}
+.f p{margin:3px 0 0}
+.f .ev{color:#55504F;font-size:12.5px}
+.f pre{background:#F7F5F4;border:1px solid #E2DEDD;padding:8px 10px;overflow-x:auto;font-size:12px;margin:4px 0 0}
+.note{color:#7A7473;font-size:12px}
+.caveat{background:#FFFFFF;border-left:5px solid #44C8F5;padding:12px 16px;margin-bottom:12px}
+.foot{margin-top:40px;padding-top:12px;border-top:1px solid #E2DEDD;color:#7A7473;font-size:12px}
+@media print{body{background:#FFFFFF}.wrap{max-width:none;padding:0}.f,.caveat{break-inside:avoid}}
+</style></head><body><div class="wrap">
+<div class="hero">
+  <div class="brand">Molehill Data Services</div>
+  <div class="tag">Catching molehills before they&#39;re mountains</div>
+  <h1>Database design review: ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</h1>
+  <div class="meta">' + @NowText + N' &#183; '
+  + CASE WHEN @IsAzureDb = 1 THEN N'Azure SQL Database' ELSE N'NOT Azure - Azure-only checks skipped' END
+  + N' &#183; '
+  + CASE WHEN @SampleData = 1 THEN N'metadata and data sampling' ELSE N'metadata only, no application data read' END
+  + N'</div>
+  <div class="rag rag-' + @Band3 + N'">' + CAST(@Score AS nvarchar(10)) + N' out of 100 &#8212; ' + @Band
+  + N' &#183; ' + CAST(@Actions AS nvarchar(10)) + N' to act on, ' + CAST(@Warns AS nvarchar(10))
+  + N' warning(s), ' + CAST(@Infos AS nvarchar(10)) + N' for information</div>
+</div>
+
+<h2>What was reviewed</h2>
+<table>
+<tr><th>Database</th><td>' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</td>
+    <th>Tables</th><td class="num">' + FORMAT((SELECT COUNT(*) FROM #Obj), 'N0') + N'</td></tr>
+<tr><th>Compatibility level</th><td>' + CAST((SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()) AS nvarchar(10)) + N'</td>
+    <th>Columns</th><td class="num">' + FORMAT((SELECT COUNT(*) FROM #Col), 'N0') + N'</td></tr>
+<tr><th>Collation</th><td>' + ISNULL(@DbCollation, N'(unknown)') + N'</td>
+    <th>Indexes</th><td class="num">' + FORMAT((SELECT COUNT(*) FROM #Idx WHERE index_id > 0), 'N0') + N'</td></tr>
+<tr><th>Service objective</th><td>' + ISNULL(CAST(DATABASEPROPERTYEX(DB_NAME(), 'ServiceObjective') AS nvarchar(50)), N'(not applicable)') + N'</td>
+    <th>Size</th><td class="num">' + FORMAT((SELECT SUM(ReservedPages) * 8 / 1024.0 FROM #Obj), 'N1') + N' MB</td></tr>
+<tr><th>Indexes measured</th><td>' + CAST(@PhysDone AS nvarchar(10)) + N' of ' + CAST(@PhysWanted AS nvarchar(10)) + N'</td>
+    <th>Checks not run</th><td class="num">' + CAST((SELECT COUNT(*) FROM #NotChecked) AS nvarchar(10)) + N'</td></tr>
+</table>
+<p class="note">The score is a summary of these checks and not a verdict on the database. A high score
+means nothing here found a problem, which is not the same as there being none. The list of checks
+that could not be run is near the end and is worth reading before trusting a short report.</p>
+
+<h2>Where the problems are</h2>
+<table><tr><th>Area</th><th class="num">To act on</th><th class="num">Warnings</th><th class="num">Information</th><th class="num">Worst</th></tr>';
+
+    SET @H = @H + ISNULL((
+        SELECT STRING_AGG(CAST(
+            N'<tr><td>' + x.Category + N'</td><td class="num">' + CAST(x.A AS nvarchar(10)) +
+            N'</td><td class="num">' + CAST(x.W AS nvarchar(10)) +
+            N'</td><td class="num">' + CAST(x.I AS nvarchar(10)) +
+            N'</td><td class="num">' + CAST(x.Worst AS nvarchar(10)) + N'</td></tr>' AS nvarchar(max)), N'')
+            WITHIN GROUP (ORDER BY x.Total DESC)
+        FROM (SELECT Category,
+                     A = SUM(CASE WHEN Class = 'Action' THEN 1 ELSE 0 END),
+                     W = SUM(CASE WHEN Class = 'Warning' THEN 1 ELSE 0 END),
+                     I = SUM(CASE WHEN Class = 'Info' THEN 1 ELSE 0 END),
+                     Worst = MAX(Impact), Total = SUM(Impact)
+              FROM #Enc GROUP BY Category) x
+    ), N'<tr><td colspan="5">Nothing found.</td></tr>');
+
+    SET @H = @H + N'</table>
+
+<h2>Findings</h2>
+<p class="note">Worst first. <b>Impact</b> is scaled by the size of the object it was found on, so the
+same mistake scores higher on a large table than a small one. <b>Act on</b> means it is costing
+something now; <b>warning</b> means it probably wants fixing but needs a judgement; <b>information</b>
+implies no action. <b>Confidence</b> is separate, and says how far that particular check can be
+trusted on its own evidence.</p>';
+
+    SET @H = @H + ISNULL((
+        SELECT STRING_AGG(CAST(
+            N'<div class="f ' + LOWER(e.Class) + N'"><div class="top">' +
+            N'<span class="imp">' + CAST(e.Impact AS nvarchar(10)) + N'</span>' +
+            N'<span class="what">' + e.Title + N'</span>' +
+            N'<span class="note">' + e.CheckCode + N' &#183; ' + e.Category +
+            N' &#183; ' + CASE e.Class WHEN 'Action' THEN N'act on' WHEN 'Warning' THEN N'warning' ELSE N'information' END +
+            N' &#183; ' + LOWER(e.Confidence) + N' confidence</span></div>' +
+            ISNULL(N'<div class="obj">' + e.ObjectName + N'</div>', N'') +
+            ISNULL(N'<p>' + e.Detail + N'</p>', N'') +
+            ISNULL(N'<div class="lbl">Evidence</div><p class="ev">' + e.Evidence + N'</p>', N'') +
+            ISNULL(N'<div class="lbl">What to do</div><p>' + e.Recommendation + N'</p>', N'') +
+            ISNULL(N'<div class="lbl">Suggested statement, to read before running</div><pre>' + e.FixScript + N'</pre>', N'') +
+            N'</div>' AS nvarchar(max)), N'')
+            WITHIN GROUP (ORDER BY e.Impact DESC, e.Class, e.CheckCode, e.ObjectName)
+        FROM #Enc e
+    ), N'<p>No findings.</p>');
+
+    SET @H = @H + N'
+
+<h2>What could not be checked</h2>
+<p class="note">A short report is not the same as a clean database. Everything below was skipped,
+and why.</p>';
+
+    SET @H = @H + ISNULL((
+        SELECT N'<table><tr><th>Check</th><th>Why it was skipped</th></tr>' + STRING_AGG(CAST(
+            N'<tr><td class="obj">' + n.CheckCode + N'</td><td>' +
+            REPLACE(REPLACE(REPLACE(n.Reason, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') +
+            N'</td></tr>' AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY n.CheckCode) + N'</table>'
+        FROM #NotChecked n
+    ), N'<p>Nothing. Every check ran.</p>');
+
+    SET @H = @H + N'
+
+<h2>How to read this</h2>
+<div class="caveat"><b>Index usage counters reset when the database comes online</b>, and on Azure SQL
+Database that includes a failover or a change of service tier, neither of which anybody necessarily
+noticed. Anything here about an index never being read means never since that reset, and the report
+says when it was. Below a week, those checks decline to make the claim at all.</div>
+<div class="caveat"><b>Missing index suggestions are suggestions.</b> SQL Server records what would
+have helped one query shape. It does not know what indexes already exist, never counts the cost of
+maintaining what it asks for, and makes no attempt to combine its own suggestions. Acting on them
+unread is how a table ends up with nineteen indexes.</div>
+<div class="caveat"><b>The code findings are read from the text of the module.</b> A SELECT * inside a
+comment reads the same as a real one. Those checks are marked at lower confidence for that reason,
+and anything that could be read from the catalog instead of from text was.</div>
+<div class="caveat"><b>Nothing here was changed.</b> This review creates nothing, alters nothing and
+runs nothing it suggests. Where a statement is shown, it is a starting point for your own staff to
+read, test and decide on.</div>
+
+<div class="foot">Molehill Data Services &#183; james.parry@molehilldataservices.com<br />
+Database design review of ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N', ' + @NowText +
+N'. Molehill Data Services Ltd is a company registered in England and Wales, number 17219913.</div>
+</div></body></html>';
+
+    SELECT  [HTML report]  = @H,
+            [Characters]   = LEN(@H),
+            [Save it as]   = N'Molehill-database-review-' + REPLACE(DB_NAME(), N' ', N'-') + N'-' +
+                             CONVERT(nvarchar(10), @StartedAt, 23) + N'.html',
+            [If it looks truncated] = N'SSMS cuts a grid cell at 65,535 characters by default. Raise it under ' +
+                             N'Tools > Options > Query Results > SQL Server > Results to Grid, then open a NEW ' +
+                             N'query window, or use Tools\Save-HealthCheckReport.ps1 which writes the file for you.';
+END
