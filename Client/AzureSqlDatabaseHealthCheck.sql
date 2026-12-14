@@ -52,6 +52,9 @@ DECLARE @MinRows bigint = 1000;     -- tables smaller than this are skipped by s
 DECLARE @MaxRowsToSample bigint = 5000000;  -- only with @SampleData. A table bigger than this is
                                     -- skipped rather than scanned, and said to be skipped. The
                                     -- scan is what makes the finding a proof, so it is not sampled.
+DECLARE @EmptyTableDays int = 90;  -- an empty table younger than this is a new table, not an
+                                    -- abandoned one, and saying so during a release would be
+                                    -- wrong every time
 DECLARE @MinCounterDays int = 7;    -- "this index is never read" is only worth saying once the
                                     -- usage counters have run long enough to mean something. Below
                                     -- this many days those checks are skipped and say so, rather
@@ -161,7 +164,20 @@ INSERT #Check (CheckCode, Category, Title, BaseWeight, Class, Confidence) VALUES
  ('TYP-014', 'Data types', N'Same column name, two different collations',   8.0, 'Warning', 'High'),
  ('TYP-015', 'Data types', N'Column is far wider than anything stored in it',7.0, 'Warning', 'High'),
  ('TYP-016', 'Data types', N'Column is NULL in every single row',            6.0, 'Warning', 'High'),
- ('TYP-017', 'Data types', N'Unicode column holding nothing but ASCII',      4.0, 'Info',    'High');
+ ('TYP-017', 'Data types', N'Unicode column holding nothing but ASCII',      4.0, 'Info',    'High'),
+ ('NAM-001', 'Naming',    N'Reserved word used as a name',                  7.0, 'Warning', 'High'),
+ ('NAM-002', 'Naming',    N'Name cannot be written without brackets',       6.0, 'Warning', 'High'),
+ ('NAM-003', 'Naming',    N'Stored procedure named sp_',                    6.0, 'Warning', 'High'),
+ ('NAM-004', 'Naming',    N'Type written into the name',                    2.0, 'Info',    'Low'),
+ ('NAM-005', 'Naming',    N'Two naming conventions in one database',        2.0, 'Info',    'Medium'),
+ ('NAM-006', 'Naming',    N'Everything is in dbo',                          2.0, 'Info',    'Low'),
+ ('NAM-007', 'Naming',    N'Constraint name was generated, not chosen',     5.0, 'Warning', 'High'),
+ ('NAM-008', 'Naming',    N'Name contains a character outside ASCII',       4.0, 'Warning', 'High'),
+ ('OLD-001', 'Leftovers', N'Looks like a backup or a copy of a table',      8.0, 'Warning', 'Medium'),
+ ('OLD-002', 'Leftovers', N'Two tables with identical columns',             6.0, 'Warning', 'Medium'),
+ ('OLD-003', 'Leftovers', N'Empty table, and not a new one',                4.0, 'Info',    'Medium'),
+ ('OLD-004', 'Leftovers', N'Table is written to but never read',            5.0, 'Warning', 'Medium'),
+ ('OLD-005', 'Leftovers', N'Schema with nothing in it',                     2.0, 'Info',    'High');
 
 -- ============================================================= FINDINGS =====
 
@@ -1848,6 +1864,389 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-017', ERROR_MESSAGE());
+END CATCH
+
+-- ================================================ NAMING AND CONVENTIONS ====
+-- Every character range below is forced to a binary collation. A LIKE range follows the
+-- collation's sort order rather than code points, so under an ordinary collation
+-- '%[^A-Za-z0-9_]%' does not mean what it reads as, and these checks would quietly find the
+-- wrong things. That was learned the hard way on the Unicode check above.
+
+-- Everything that can be named, in one place, so the naming checks read one list.
+CREATE TABLE #Named (
+    Kind       varchar(20)   NOT NULL,
+    SchemaName sysname       NULL,
+    ObjectName sysname       NOT NULL,
+    FullName   nvarchar(520) NOT NULL
+);
+
+BEGIN TRY
+    INSERT #Named (Kind, SchemaName, ObjectName, FullName)
+    SELECT N'table', o.SchemaName, o.TableName, o.FullName FROM #Obj o
+    UNION ALL
+    SELECT N'column', o.SchemaName, c.ColumnName, o.FullName + N'.' + QUOTENAME(c.ColumnName)
+    FROM #Col c JOIN #Obj o ON o.object_id = c.object_id
+    UNION ALL
+    SELECT CASE m.type WHEN 'P' THEN N'procedure' WHEN 'V' THEN N'view'
+                       WHEN 'FN' THEN N'function' WHEN 'IF' THEN N'function'
+                       WHEN 'TF' THEN N'function' ELSE N'object' END,
+           s.name, m.name, QUOTENAME(s.name) + N'.' + QUOTENAME(m.name)
+    FROM sys.objects m JOIN sys.schemas s ON s.schema_id = m.schema_id
+    WHERE m.is_ms_shipped = 0 AND m.type IN ('P', 'V', 'FN', 'IF', 'TF')
+    UNION ALL
+    SELECT N'index', o.SchemaName, i.IndexName, o.FullName + N'.' + QUOTENAME(i.IndexName)
+    FROM #Idx i JOIN #Obj o ON o.object_id = i.object_id
+    WHERE i.IndexName IS NOT NULL;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('(names)', N'The list of names could not be built: ' + ERROR_MESSAGE());
+END CATCH
+
+-- NAM-001  A reserved word as a name. It compiles today because it is bracketed everywhere it is
+-- used; it breaks the first time somebody writes it without brackets, and it breaks tooling that
+-- generates SQL.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-001', n.FullName, NULL,
+           N'The ' + n.Kind + N' is called ' + QUOTENAME(n.ObjectName) + N', which is a reserved word in T-SQL.',
+           N'Reserved word: ' + n.ObjectName + N'.',
+           N'Every reference to it has to be bracketed, for ever, by every person and every tool ' +
+           N'that touches it. The day one is missed the error is a syntax error somewhere that ' +
+           N'looks unrelated. Renaming is cheap now and expensive later.'
+    FROM #Named n
+    JOIN (VALUES
+        (N'ABSOLUTE'),(N'ACTION'),(N'ADD'),(N'ALL'),(N'ALTER'),(N'AND'),(N'ANY'),(N'AS'),(N'ASC'),
+        (N'AUTHORIZATION'),(N'BACKUP'),(N'BEGIN'),(N'BETWEEN'),(N'BREAK'),(N'BROWSE'),(N'BULK'),
+        (N'BY'),(N'CASCADE'),(N'CASE'),(N'CHECK'),(N'CHECKPOINT'),(N'CLOSE'),(N'CLUSTERED'),
+        (N'COALESCE'),(N'COLLATE'),(N'COLUMN'),(N'COMMIT'),(N'COMPUTE'),(N'CONSTRAINT'),
+        (N'CONTAINS'),(N'CONTINUE'),(N'CONVERT'),(N'CREATE'),(N'CROSS'),(N'CURRENT'),(N'CURSOR'),
+        (N'DATABASE'),(N'DBCC'),(N'DEALLOCATE'),(N'DECLARE'),(N'DEFAULT'),(N'DELETE'),(N'DENY'),
+        (N'DESC'),(N'DISK'),(N'DISTINCT'),(N'DOUBLE'),(N'DROP'),(N'ELSE'),(N'END'),(N'ERRLVL'),
+        (N'ESCAPE'),(N'EXCEPT'),(N'EXEC'),(N'EXECUTE'),(N'EXISTS'),(N'EXIT'),(N'EXTERNAL'),
+        (N'FETCH'),(N'FILE'),(N'FILLFACTOR'),(N'FOR'),(N'FOREIGN'),(N'FREETEXT'),(N'FROM'),
+        (N'FULL'),(N'FUNCTION'),(N'GOTO'),(N'GRANT'),(N'GROUP'),(N'HAVING'),(N'IDENTITY'),
+        (N'IF'),(N'IN'),(N'INDEX'),(N'INNER'),(N'INSERT'),(N'INTERSECT'),(N'INTO'),(N'IS'),
+        (N'JOIN'),(N'KEY'),(N'KILL'),(N'LEFT'),(N'LIKE'),(N'LINENO'),(N'MERGE'),(N'NATIONAL'),
+        (N'NOCHECK'),(N'NONCLUSTERED'),(N'NOT'),(N'NULL'),(N'NULLIF'),(N'OF'),(N'OFF'),(N'OFFSETS'),
+        (N'ON'),(N'OPEN'),(N'OPTION'),(N'OR'),(N'ORDER'),(N'OUTER'),(N'OVER'),(N'PERCENT'),
+        (N'PIVOT'),(N'PLAN'),(N'PRECISION'),(N'PRIMARY'),(N'PRINT'),(N'PROC'),(N'PROCEDURE'),
+        (N'PUBLIC'),(N'RAISERROR'),(N'READ'),(N'READTEXT'),(N'RECONFIGURE'),(N'REFERENCES'),
+        (N'REPLICATION'),(N'RESTORE'),(N'RESTRICT'),(N'RETURN'),(N'REVERT'),(N'REVOKE'),(N'RIGHT'),
+        (N'ROLLBACK'),(N'ROWCOUNT'),(N'ROWGUIDCOL'),(N'RULE'),(N'SAVE'),(N'SCHEMA'),(N'SELECT'),
+        (N'SESSION_USER'),(N'SET'),(N'SETUSER'),(N'SHUTDOWN'),(N'SOME'),(N'STATISTICS'),
+        (N'SYSTEM_USER'),(N'TABLE'),(N'TABLESAMPLE'),(N'TEXTSIZE'),(N'THEN'),(N'TO'),(N'TOP'),
+        (N'TRAN'),(N'TRANSACTION'),(N'TRIGGER'),(N'TRUNCATE'),(N'UNION'),(N'UNIQUE'),(N'UNPIVOT'),
+        (N'UPDATE'),(N'UPDATETEXT'),(N'USE'),(N'USER'),(N'VALUES'),(N'VARYING'),(N'VIEW'),
+        (N'WAITFOR'),(N'WHEN'),(N'WHERE'),(N'WHILE'),(N'WITH'),(N'WRITETEXT')
+    ) w(Word) ON w.Word = n.ObjectName;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-001', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-002  Names that cannot be written without brackets: spaces, punctuation, a leading digit.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-002', n.FullName, NULL,
+           N'The ' + n.Kind + N' is called ' + QUOTENAME(n.ObjectName) + N', which contains ' +
+           CASE WHEN n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'%[0-9]%'
+                      AND n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'[0-9]%'
+                THEN N'a leading digit' ELSE N'characters that are not letters, digits or underscores' END + N'.',
+           N'Name: ' + n.ObjectName + N'.',
+           N'A name like this has to be bracketed everywhere, which makes dynamic SQL, ORM mapping ' +
+           N'and generated scripts more fragile than they need to be, and a space in particular is ' +
+           N'easy to mistype and hard to see. Rename it to letters, digits and underscores.'
+    FROM #Named n
+    WHERE n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'%[^A-Za-z0-9_@#]%'
+       OR n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'[0-9]%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-002', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-003  A stored procedure called sp_something.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-003', n.FullName, NULL,
+           N'This stored procedure is named with the sp_ prefix, which SQL Server treats specially.',
+           N'Name: ' + n.ObjectName + N'.',
+           N'sp_ is reserved for system procedures. SQL Server looks in master FIRST for anything ' +
+           N'called sp_, finds nothing, and only then looks here, so every call pays for a lookup ' +
+           N'that was never going to succeed. Worse, if Microsoft ever ships a system procedure of ' +
+           N'the same name, theirs wins and this one silently stops being called. Rename it to ' +
+           N'anything else.'
+    FROM #Named n
+    WHERE n.Kind = N'procedure'
+      AND n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'sp[_]%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-003', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-004  The type of the object written into its own name. Entirely a matter of taste, so it is
+-- reported once for the database rather than once per object, and weighted accordingly.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-004', N'(whole database)', NULL,
+           N'There are ' + CAST(h.N AS nvarchar(10)) + N' objects whose name begins with a prefix ' +
+           N'saying what kind of object it is (tbl, vw, usp, sp, fn and so on).',
+           N'Examples: ' + h.Examples + N'.',
+           N'This is a matter of taste and nothing here depends on it. The argument against is that ' +
+           N'the catalog already records what each object is, the prefix is one more thing to keep ' +
+           N'true when a table becomes a view, and it sorts every object by its type rather than by ' +
+           N'what it is about. Mentioned once, for consistency, not as a defect.'
+    FROM (
+        SELECT N = COUNT(*),
+               Examples = STRING_AGG(CAST(n.ObjectName AS nvarchar(max)), N', ') WITHIN GROUP (ORDER BY n.ObjectName)
+        FROM (SELECT TOP (8) n.ObjectName FROM #Named n
+              WHERE n.Kind IN (N'table', N'view', N'procedure', N'function')
+                AND (n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'tbl[_A-Z]%'
+                  OR n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'vw[_A-Z]%'
+                  OR n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'usp[_A-Z]%'
+                  OR n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'udf[_A-Z]%'
+                  OR n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'fn[_A-Z]%')
+              ORDER BY n.ObjectName) n
+    ) h
+    WHERE h.N > 0;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-004', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-005  Two naming conventions in the same database, measured rather than asserted.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-005', N'(whole database)', NULL,
+           N'Table names are split between two conventions: ' + CAST(m.Snake AS nvarchar(10)) +
+           N' use under_scores and ' + CAST(m.Pascal AS nvarchar(10)) + N' do not.',
+           N'Tables: ' + CAST(m.Total AS nvarchar(10)) + N'. With underscores: ' +
+           CAST(m.Snake AS nvarchar(10)) + N'. Without: ' + CAST(m.Pascal AS nvarchar(10)) + N'.',
+           N'Nothing breaks because of this. It costs a little every day, in that nobody can guess ' +
+           N'a table name without looking it up, and it is usually the fingerprint of two eras of ' +
+           N'development or of a merged system. Worth settling on one for anything new, rather than ' +
+           N'renaming what is there.'
+    FROM (
+        SELECT Total  = COUNT(*),
+               Snake  = SUM(CASE WHEN o.TableName COLLATE Latin1_General_BIN2 LIKE N'%[_]%' THEN 1 ELSE 0 END),
+               Pascal = SUM(CASE WHEN o.TableName COLLATE Latin1_General_BIN2 LIKE N'%[_]%' THEN 0 ELSE 1 END)
+        FROM #Obj o
+    ) m
+    WHERE m.Total >= 10
+      AND m.Snake * 5 >= m.Total      -- each style is at least a fifth of the tables, so it is a
+      AND m.Pascal * 5 >= m.Total;    -- genuine split rather than a handful of exceptions
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-005', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-006  Every table in dbo.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-006', N'(whole database)', NULL,
+           N'All ' + CAST(s.Tables AS nvarchar(10)) + N' tables are in the dbo schema.',
+           N'Schemas in use: 1 (dbo). Tables: ' + CAST(s.Tables AS nvarchar(10)) + N'.',
+           N'At this size, schemas are worth considering. They group tables by what they are for, ' +
+           N'and more usefully they are the unit permissions are granted on, so a reporting account ' +
+           N'can be given SELECT on one schema rather than on a list of tables that has to be kept ' +
+           N'up to date. No action is implied for an application that is working.'
+    FROM (SELECT Tables = COUNT(*), Schemas = COUNT(DISTINCT o.SchemaName) FROM #Obj o) s
+    WHERE s.Schemas = 1 AND s.Tables >= 20;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-006', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-007  Constraint names SQL Server invented because nobody supplied one.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-007', QUOTENAME(s.name) + N'.' + QUOTENAME(OBJECT_NAME(o.parent_object_id)) + N'.' + QUOTENAME(o.name), NULL,
+           N'This constraint has a name SQL Server generated, ending in a hash of the object it was ' +
+           N'created on.',
+           N'Name: ' + o.name + N'. Type: ' + o.type_desc + N'.',
+           N'The generated part is different in every database the schema is deployed to, because it ' +
+           N'depends on object ids. That means a script that drops the constraint by name works in ' +
+           N'one environment and fails in the next, comparison tools report differences that are not ' +
+           N'real, and nobody can tell from the name what the constraint does. Name constraints ' +
+           N'explicitly when they are created.'
+    FROM sys.objects o
+    JOIN sys.schemas s ON s.schema_id = o.schema_id
+    WHERE o.is_ms_shipped = 0
+      AND o.type IN ('D', 'C', 'PK', 'UQ', 'F')
+      AND o.parent_object_id <> 0
+      AND (o.name COLLATE Latin1_General_BIN2 LIKE N'PK[_][_]%'
+        OR o.name COLLATE Latin1_General_BIN2 LIKE N'DF[_][_]%'
+        OR o.name COLLATE Latin1_General_BIN2 LIKE N'UQ[_][_]%'
+        OR o.name COLLATE Latin1_General_BIN2 LIKE N'CK[_][_]%'
+        OR o.name COLLATE Latin1_General_BIN2 LIKE N'FK[_][_]%');
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-007', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-008  A character outside ASCII in a name.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'NAM-008', n.FullName, NULL,
+           N'The name of this ' + n.Kind + N' contains a character outside plain ASCII.',
+           N'Name: ' + n.ObjectName + N'.',
+           N'Legal, and occasionally deliberate. The risk is everything downstream: a file name, a ' +
+           N'CSV export, a report header, an ORM class name, a URL. A non-breaking space or a curly ' +
+           N'quotation mark pasted in from a document is the usual cause, and it is invisible in ' +
+           N'most editors, so a name that looks identical to another is not.'
+    FROM #Named n
+    WHERE n.ObjectName COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-008', ERROR_MESSAGE());
+END CATCH
+
+-- ============================================================= LEFTOVERS ====
+
+-- OLD-001  Tables whose name says they are a backup, a copy or a trial.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'OLD-001', o.FullName, o.[Rows],
+           N'The name of this table suggests it is a backup, a copy or a one-off taken during a ' +
+           N'piece of work, rather than part of the application.',
+           N'Rows: ' + FORMAT(o.[Rows], 'N0') + N'. Size: ' + FORMAT(o.ReservedPages * 8 / 1024.0, 'N1') +
+           N' MB. Created: ' + CONVERT(nvarchar(20), o.create_date, 120) +
+           N'. Last modified: ' + CONVERT(nvarchar(20), o.modify_date, 120) + N'.',
+           N'Find out whether anything still reads it. These are made during a migration or an ' +
+           N'incident, with every intention of removing them, and they survive because nobody is ' +
+           N'ever quite sure. They cost storage and backup time, they confuse anyone reading the ' +
+           N'schema, and a copy of a table containing personal data is a copy that nobody is ' +
+           N'thinking about when retention is reviewed. If it is wanted, rename it to say why it ' +
+           N'exists and when it can go.'
+    FROM #Obj o
+    WHERE o.TableName LIKE N'%bak%'    OR o.TableName LIKE N'%backup%'  OR o.TableName LIKE N'%[_]old%'
+       OR o.TableName LIKE N'old[_]%'  OR o.TableName LIKE N'%[_]copy%' OR o.TableName LIKE N'copy[_]%'
+       OR o.TableName LIKE N'copy of%' OR o.TableName LIKE N'%[_]tmp%'  OR o.TableName LIKE N'tmp[_]%'
+       OR o.TableName LIKE N'%[_]temp%' OR o.TableName LIKE N'temp[_]%' OR o.TableName LIKE N'%[_]test%'
+       OR o.TableName LIKE N'test[_]%' OR o.TableName LIKE N'%[_]orig%' OR o.TableName LIKE N'%[_]new'
+       OR o.TableName LIKE N'%[_]delete%' OR o.TableName LIKE N'%[_]dont[_]%'
+       OR o.TableName LIKE N'%[_]20[0-9][0-9]%' OR o.TableName LIKE N'%[_]v[0-9]';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('OLD-001', ERROR_MESSAGE());
+END CATCH
+
+-- OLD-002  Two tables with exactly the same columns. Columns are compared by name, so a copy
+-- made in a different order is still caught.
+BEGIN TRY
+    ;WITH sig AS (
+        SELECT c.object_id,
+               Signature = STRING_AGG(CAST(c.ColumnName + N':' + c.TypeName + N':' +
+                                           CAST(c.max_length AS nvarchar(10)) AS nvarchar(max)), N'|')
+                           WITHIN GROUP (ORDER BY c.ColumnName),
+               Cols = COUNT(*)
+        FROM #Col c
+        GROUP BY c.object_id
+    ),
+    dup AS (
+        SELECT s.Signature, s.Cols, Tables = COUNT(*)
+        FROM sig s GROUP BY s.Signature, s.Cols HAVING COUNT(*) > 1
+    )
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'OLD-002', w.Names, w.MaxRows,
+           N'These ' + CAST(d.Tables AS nvarchar(10)) + N' tables have exactly the same ' +
+           CAST(d.Cols AS nvarchar(10)) + N' columns, with the same names and the same types.',
+           N'Tables and row counts: ' + w.Detail + N'.',
+           N'Identical structure usually means one was copied from another: before a release, ' +
+           N'during a migration, or to try something. Occasionally it is deliberate, for ' +
+           N'partitioning by hand or for an archive. Work out which, then either document why both ' +
+           N'exist or remove the one that does not.'
+    FROM dup d
+    CROSS APPLY (
+        SELECT Names = STRING_AGG(CAST(o.FullName AS nvarchar(max)), N', ') WITHIN GROUP (ORDER BY o.FullName),
+               Detail = STRING_AGG(CAST(o.FullName + N' (' + FORMAT(o.[Rows], 'N0') + N' rows)' AS nvarchar(max)), N'; ')
+                        WITHIN GROUP (ORDER BY o.FullName),
+               MaxRows = MAX(o.[Rows])
+        FROM sig s2 JOIN #Obj o ON o.object_id = s2.object_id
+        WHERE s2.Signature = d.Signature
+    ) w;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('OLD-002', ERROR_MESSAGE());
+END CATCH
+
+-- OLD-003  An empty table that is not a new one.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'OLD-003', o.FullName, NULL,
+           N'This table has no rows, and it was created ' +
+           CAST(DATEDIFF(day, o.create_date, GETUTCDATE()) AS nvarchar(10)) + N' days ago.',
+           N'Created: ' + CONVERT(nvarchar(20), o.create_date, 120) +
+           N'. Last modified: ' + CONVERT(nvarchar(20), o.modify_date, 120) + N'. Rows: 0.',
+           N'An empty table that has been empty for months is usually one of three things: a feature ' +
+           N'that was never finished, a feature that was removed and left its table behind, or a ' +
+           N'table that is genuinely only used occasionally. The first two can go. Check for code ' +
+           N'referring to it before removing it, because a missing table is a harder failure than ' +
+           N'an empty one.'
+    FROM #Obj o
+    WHERE o.[Rows] = 0
+      AND o.IsHistoryTable = 0
+      AND o.create_date < DATEADD(day, -@EmptyTableDays, GETUTCDATE());
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('OLD-003', ERROR_MESSAGE());
+END CATCH
+
+-- OLD-004  A table that has been neither read nor written since the counters reset. Gated on the
+-- age of those counters for the same reason the index checks are.
+IF ISNULL(@CounterDays, -1) < @MinCounterDays
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('OLD-004', N'The usage counters are only ' + ISNULL(CAST(@CounterDays AS nvarchar(10)), N'an unknown number of') +
+            N' day(s) old, which is under @MinCounterDays. Every table looks untouched on a database ' +
+            N'that has just come online.');
+
+BEGIN TRY
+    IF ISNULL(@CounterDays, -1) >= @MinCounterDays
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'OLD-004', o.FullName, o.[Rows],
+           N'Something is still writing to this table, and nothing has read it since the usage ' +
+           N'counters were reset.',
+           N'Rows: ' + FORMAT(o.[Rows], 'N0') + N'. Size: ' + FORMAT(o.ReservedPages * 8 / 1024.0, 'N1') +
+           N' MB. Writes: ' + FORMAT(u.Writes, 'N0') + N'. Reads: 0. ' + @CounterNote,
+           N'A table that is filled and never read is paying for itself twice: the writes cost time ' +
+           N'on every transaction that makes them, and the rows cost storage and backup. Audit and ' +
+           N'logging tables look exactly like this and are often genuinely wanted, because the ' +
+           N'reading happens during an incident rather than every day - so the question is whether ' +
+           N'anyone would in fact go and look, and whether the retention is deliberate. Where the ' +
+           N'answer is no, this is usually the largest easy saving in a database.'
+    FROM #Obj o
+    CROSS APPLY (
+        SELECT Reads  = ISNULL(SUM(u.user_seeks + u.user_scans + u.user_lookups), 0),
+               Writes = ISNULL(SUM(u.user_updates), 0)
+        FROM #IdxUse u WHERE u.object_id = o.object_id
+    ) u
+    WHERE o.[Rows] >= @MinRows
+      AND o.IsHistoryTable = 0
+      AND u.Writes > 0
+      AND u.Reads = 0;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('OLD-004', ERROR_MESSAGE());
+END CATCH
+
+-- OLD-005  A schema with nothing in it.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'OLD-005', QUOTENAME(s.name), NULL,
+           N'The schema ' + QUOTENAME(s.name) + N' contains no objects at all.',
+           N'Owner: ' + ISNULL(USER_NAME(s.principal_id), N'(unknown)') + N'.',
+           N'Usually the remains of something that was moved or removed. Harmless, but a schema is ' +
+           N'a permission boundary, so an empty one that still has grants on it is a permission ' +
+           N'nobody is reviewing. Drop it or document what it is waiting for.'
+    FROM sys.schemas s
+    -- 1 to 4 are dbo, guest, INFORMATION_SCHEMA and sys; 16384 and up are the schemas that come
+    -- with the fixed database roles (db_owner, db_datareader and the rest). Those exist in every
+    -- database, are always empty, and are nobody's leftovers. Only the range between is ours.
+    WHERE s.schema_id BETWEEN 5 AND 16383
+      AND NOT EXISTS (SELECT 1 FROM sys.objects o WHERE o.schema_id = s.schema_id)
+      AND NOT EXISTS (SELECT 1 FROM sys.types t WHERE t.schema_id = s.schema_id);
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('OLD-005', ERROR_MESSAGE());
 END CATCH
 
 -- ============================================================== SCORING =====

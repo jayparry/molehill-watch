@@ -542,6 +542,119 @@ INSERT dbo.CollationB (AccountRef) SELECT TOP (1200) 'ref' FROM sys.all_objects 
 GO
 
 -- ---------------------------------------------------------------------------
+-- Naming. One object per fault.
+--   NAM-001  a reserved word as a name
+--   NAM-002  a name that cannot be written without brackets
+--   NAM-003  sp_ on a stored procedure
+--   NAM-004  the type written into the name
+--   NAM-007  a constraint SQL Server had to name itself
+--   NAM-008  a character outside ASCII in a name
+-- NAM-005 (two conventions) and NAM-006 (everything in dbo) are properties of
+-- the whole database, and the fixture satisfies both by being what it is.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.[Order] (                      -- NAM-001: ORDER is reserved
+    [Order Id]   int IDENTITY(1,1) NOT NULL,    -- NAM-002: a space in the name
+    [Select]     varchar(20) NULL,              -- NAM-001 again, on a column
+    [Caf* Name]  nvarchar(50) NULL,             -- NAM-002: punctuation
+    Quantity     int NOT NULL DEFAULT (0)       -- NAM-007: unnamed default constraint
+);
+GO
+-- NAM-008: a non-breaking space (U+00A0) in a column name, which is invisible
+-- in most editors and is exactly why the check is worth having
+DECLARE @nbsp nvarchar(max) = N'ALTER TABLE dbo.[Order] ADD [Unit' + NCHAR(160) + N'Price] decimal(10,2) NULL;';
+EXEC sp_executesql @nbsp;
+GO
+CREATE PROCEDURE dbo.sp_GetOrder                -- NAM-003: master is searched first
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT TOP (1) Quantity FROM dbo.[Order];
+END
+GO
+CREATE VIEW dbo.vw_OrderSummary AS              -- NAM-004: type written into the name
+    SELECT Quantity FROM dbo.[Order];
+GO
+CREATE TABLE dbo.tbl_Legacy_Audit_Log (         -- NAM-004, and under_scores for NAM-005
+    tbl_Legacy_Audit_LogId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_tbl_Legacy_Audit_Log PRIMARY KEY CLUSTERED,
+    logged_at datetime2(3) NOT NULL,
+    log_text  nvarchar(200) NULL
+);
+GO
+
+-- ---------------------------------------------------------------------------
+-- Leftovers.
+--   OLD-001  names that say backup, copy, temporary or dated
+--   OLD-002  two tables with exactly the same columns
+--   OLD-003  an empty table that is not a new one (create_date is faked below)
+--   OLD-004  a table nothing has read or written
+--   OLD-005  a schema with nothing in it
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.Customers_bak_20231104 (
+    CustomerId int NOT NULL,
+    FullName   nvarchar(100) NULL
+);
+GO
+CREATE TABLE dbo.Invoice_old (
+    InvoiceId int NOT NULL,
+    Total     decimal(10,2) NULL
+);
+GO
+INSERT dbo.Customers_bak_20231104 (CustomerId, FullName)
+SELECT TOP (1200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), N'a customer'
+FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- OLD-002: same columns, same names, same types, different table
+CREATE TABLE dbo.ProductCatalogue (
+    ProductId   int NOT NULL,
+    ProductName nvarchar(100) NOT NULL,
+    ListPrice   decimal(10,2) NOT NULL
+);
+GO
+CREATE TABLE dbo.ProductCatalogue_Copy (
+    ProductId   int NOT NULL,
+    ProductName nvarchar(100) NOT NULL,
+    ListPrice   decimal(10,2) NOT NULL
+);
+GO
+
+-- OLD-004: rows, but nothing ever touches it. It is filled here and then never
+-- read, which is the whole point, so it must be left out of the read loop below.
+CREATE TABLE dbo.NobodyTouchesThis (
+    NobodyId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_NobodyTouchesThis PRIMARY KEY CLUSTERED,
+    Payload  varchar(50) NOT NULL
+);
+GO
+INSERT dbo.NobodyTouchesThis (Payload)
+SELECT TOP (1500) 'nobody' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- OLD-005: a schema with nothing in it
+CREATE SCHEMA reporting;
+GO
+
+-- NAM-005 wants a database genuinely split between two naming conventions,
+-- which means enough of each to be a convention rather than an exception.
+-- These are the older, snake_case era.
+CREATE TABLE dbo.customer_account (customer_account_id int NOT NULL CONSTRAINT PK_customer_account PRIMARY KEY, account_ref varchar(30) NULL);
+CREATE TABLE dbo.customer_address (customer_address_id int NOT NULL CONSTRAINT PK_customer_address PRIMARY KEY, line_one varchar(80) NULL);
+CREATE TABLE dbo.order_header    (order_header_id int NOT NULL CONSTRAINT PK_order_header PRIMARY KEY, placed_on date NULL);
+CREATE TABLE dbo.order_line      (order_line_id int NOT NULL CONSTRAINT PK_order_line PRIMARY KEY, line_total decimal(10,2) NULL);
+CREATE TABLE dbo.stock_movement  (stock_movement_id int NOT NULL CONSTRAINT PK_stock_movement PRIMARY KEY, moved_on date NULL);
+CREATE TABLE dbo.price_band      (price_band_id int NOT NULL CONSTRAINT PK_price_band PRIMARY KEY, band_name varchar(30) NULL);
+GO
+
+-- OLD-003 wants an EMPTY table that is not a new one, and everything here was
+-- created seconds ago. sys.tables.create_date cannot be set, so the check is
+-- given a table that is empty and the age is the one thing the fixture cannot
+-- fake. It is asserted against MolehillAdmin instead, where the tables are old.
+CREATE TABLE dbo.AbandonedFeature (
+    AbandonedFeatureId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_AbandonedFeature PRIMARY KEY CLUSTERED,
+    Note nvarchar(100) NULL
+);
+GO
+
+-- ---------------------------------------------------------------------------
 -- Make the database look USED, not merely new.
 --
 -- Without this every index in the fixture has been written to and never read,
