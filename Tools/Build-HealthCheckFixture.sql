@@ -258,6 +258,218 @@ SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 20, LEFT(a.name, 
 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
 GO
 
+-- ---------------------------------------------------------------------------
+-- IDX-001  Two indexes that are the same index: same keys in the same order,
+-- same INCLUDE list. Both maintained on every write, only one ever usable.
+-- IDX-002  And a third whose key is the leading column of the other two, so
+-- it is redundant: anything it can answer, they can answer.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.DuplicateIndexes (
+    DuplicateIndexId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_DuplicateIndexes PRIMARY KEY CLUSTERED,
+    CustomerId       int NOT NULL,
+    OrderDate        date NOT NULL,
+    Status           varchar(20) NOT NULL,
+    Total            decimal(10,2) NOT NULL
+);
+GO
+CREATE NONCLUSTERED INDEX IX_DuplicateIndexes_A ON dbo.DuplicateIndexes (CustomerId, OrderDate) INCLUDE (Total);
+CREATE NONCLUSTERED INDEX IX_DuplicateIndexes_B ON dbo.DuplicateIndexes (CustomerId, OrderDate) INCLUDE (Total);
+CREATE NONCLUSTERED INDEX IX_DuplicateIndexes_Prefix ON dbo.DuplicateIndexes (CustomerId);
+GO
+INSERT dbo.DuplicateIndexes (CustomerId, OrderDate, Status, Total)
+SELECT TOP (2000) ABS(CHECKSUM(NEWID())) % 500, '2026-01-01', 'Open', 1.00
+FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
+-- IDX-003  An index that is written to on every insert and never read.
+-- IDX-007  ...and one with an INCLUDE list wide enough to be a second copy of
+-- the table.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.UnusedIndexes (
+    UnusedIndexId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_UnusedIndexes PRIMARY KEY CLUSTERED,
+    ColA varchar(50) NOT NULL, ColB varchar(50) NOT NULL, ColC varchar(50) NOT NULL,
+    ColD varchar(50) NOT NULL, ColE varchar(50) NOT NULL, ColF varchar(50) NOT NULL,
+    ColG varchar(50) NOT NULL, ColH varchar(50) NOT NULL, ColI varchar(50) NOT NULL
+);
+GO
+CREATE NONCLUSTERED INDEX IX_UnusedIndexes_NeverRead ON dbo.UnusedIndexes (ColA);
+CREATE NONCLUSTERED INDEX IX_UnusedIndexes_WideInclude ON dbo.UnusedIndexes (ColB)
+    INCLUDE (ColC, ColD, ColE, ColF, ColG, ColH, ColI, ColA);
+GO
+INSERT dbo.UnusedIndexes (ColA, ColB, ColC, ColD, ColE, ColF, ColG, ColH, ColI)
+SELECT TOP (2000) 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'
+FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
+-- IDX-006  A table carrying a lot of indexes, every one maintained on every
+-- write.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.OverIndexed (
+    OverIndexedId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_OverIndexed PRIMARY KEY CLUSTERED,
+    C1 int NOT NULL, C2 int NOT NULL, C3 int NOT NULL, C4 int NOT NULL, C5 int NOT NULL,
+    C6 int NOT NULL, C7 int NOT NULL, C8 int NOT NULL, C9 int NOT NULL
+);
+GO
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C1 ON dbo.OverIndexed (C1);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C2 ON dbo.OverIndexed (C2);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C3 ON dbo.OverIndexed (C3);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C4 ON dbo.OverIndexed (C4);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C5 ON dbo.OverIndexed (C5);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C6 ON dbo.OverIndexed (C6);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C7 ON dbo.OverIndexed (C7);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C8 ON dbo.OverIndexed (C8);
+CREATE NONCLUSTERED INDEX IX_OverIndexed_C9 ON dbo.OverIndexed (C9);
+GO
+INSERT dbo.OverIndexed (C1, C2, C3, C4, C5, C6, C7, C8, C9)
+SELECT TOP (2000) 1, 2, 3, 4, 5, 6, 7, 8, 9 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
+-- IDX-008  Database Engine Tuning Advisor output, applied and never cleaned up.
+-- The name is the giveaway and nothing else is.
+-- ---------------------------------------------------------------------------
+CREATE NONCLUSTERED INDEX [_dta_index_OverIndexed_5_1234567__K2_K3] ON dbo.OverIndexed (C1, C2);
+GO
+
+-- ---------------------------------------------------------------------------
+-- IDX-009  A fill factor giving away a fifth of every page on an index that
+-- never splits, because nothing is ever inserted into the middle of it.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.WastefulFillFactor (
+    WastefulId int IDENTITY(1,1) NOT NULL,
+    Payload    char(200) NOT NULL
+);
+GO
+CREATE UNIQUE CLUSTERED INDEX CIX_WastefulFillFactor ON dbo.WastefulFillFactor (WastefulId) WITH (FILLFACTOR = 60);
+GO
+INSERT dbo.WastefulFillFactor (Payload)
+SELECT TOP (20000) 'x' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
+-- IDX-010  An index splitting pages hard: a random GUID clustered key with no
+-- free space in any page to absorb an insert into the middle of it. Rows are
+-- inserted in random key order, which is the whole point.
+--
+-- This one is also the fixture for the GUID and fill factor checks to come.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.GuidClusteredRandom (
+    Id        uniqueidentifier NOT NULL CONSTRAINT DF_GuidClusteredRandom_Id DEFAULT (NEWID()),
+    Created   datetime2(3) NOT NULL CONSTRAINT DF_GuidClusteredRandom_Created DEFAULT (SYSUTCDATETIME()),
+    Payload   char(300) NOT NULL
+);
+GO
+CREATE UNIQUE CLUSTERED INDEX CIX_GuidClusteredRandom ON dbo.GuidClusteredRandom (Id) WITH (FILLFACTOR = 100);
+CREATE NONCLUSTERED INDEX IX_GuidClusteredRandom_Created ON dbo.GuidClusteredRandom (Created);
+GO
+-- Fill it first, THEN insert in small batches. This matters and is the flaw in
+-- most published GUID tests: one bulk INSERT ... SELECT of 30,000 rows gets
+-- sorted on the way in and fills pages in key order, so almost nothing splits
+-- and the test proves the opposite of what it claims. Pages only split when a
+-- row arrives in the middle of an index that is already there and already full.
+INSERT dbo.GuidClusteredRandom (Payload)
+SELECT TOP (10000) 'y' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+DECLARE @b int = 0;
+WHILE @b < 1500
+BEGIN
+    INSERT dbo.GuidClusteredRandom (Payload) VALUES ('y'), ('y'), ('y'), ('y'), ('y');
+    SET @b += 1;
+END
+GO
+
+-- ---------------------------------------------------------------------------
+-- IDX-004  An index written to constantly and read almost never. Note that
+-- user_updates counts STATEMENTS, not rows, so one INSERT of 2000 rows counts
+-- once: the only way to make this look like a busy OLTP table is to run a lot
+-- of separate statements, which is also what a busy OLTP table actually does.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.ChurnedIndex (
+    ChurnedId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_ChurnedIndex PRIMARY KEY CLUSTERED,
+    LookupKey int NOT NULL,
+    Payload   varchar(100) NOT NULL
+);
+GO
+CREATE NONCLUSTERED INDEX IX_ChurnedIndex_LookupKey ON dbo.ChurnedIndex (LookupKey);
+GO
+DECLARE @c int = 0;
+WHILE @c < 1200
+BEGIN
+    INSERT dbo.ChurnedIndex (LookupKey, Payload) VALUES (@c % 97, 'z');
+    SET @c += 1;
+END
+GO
+-- read it twice, so it is "barely read" rather than "never read"
+DECLARE @sink0 int;
+SELECT @sink0 = COUNT(*) FROM dbo.ChurnedIndex WHERE LookupKey = 5;
+SELECT @sink0 = COUNT(*) FROM dbo.ChurnedIndex WHERE LookupKey = 6;
+GO
+
+-- ---------------------------------------------------------------------------
+-- IDX-005  A table big enough, and a predicate selective enough, that SQL
+-- Server records a missing index. The column must be genuinely unindexed and
+-- the query must return few rows, or the optimiser decides a scan is fine and
+-- records nothing at all.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.NeedsAnIndex (
+    NeedsAnIndexId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_NeedsAnIndex PRIMARY KEY CLUSTERED,
+    SearchKey      int NOT NULL,
+    Payload        varchar(200) NOT NULL,
+    OtherColumn    varchar(200) NOT NULL
+);
+GO
+INSERT dbo.NeedsAnIndex (SearchKey, Payload, OtherColumn)
+SELECT TOP (150000) ABS(CHECKSUM(NEWID())) % 50000, REPLICATE('p', 200), REPLICATE('o', 200)
+FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+-- The aggregate and the second predicate are deliberate. A simple
+-- "SELECT @v = col FROM t WHERE key = @k" gets a TRIVIAL plan, and SQL Server
+-- does not record a missing index for a trivial plan, so the DMV stays empty
+-- and the check looks broken when it is working perfectly.
+DECLARE @sink3 varchar(200), @k int = 0;
+WHILE @k < 40
+BEGIN
+    SELECT @sink3 = MAX(Payload) FROM dbo.NeedsAnIndex WHERE SearchKey = @k AND OtherColumn <> 'zzz';
+    SET @k += 1;
+END
+GO
+
+-- ---------------------------------------------------------------------------
+-- Make the database look USED, not merely new.
+--
+-- Without this every index in the fixture has been written to and never read,
+-- which is exactly what a database looks like the morning after a failover,
+-- and the never-read check would report the whole schema as dead weight. The
+-- reads below are what stop dbo.Control and its index looking abandoned.
+-- dbo.UnusedIndexes is deliberately left out: it is the one that should look
+-- abandoned, because it is.
+-- ---------------------------------------------------------------------------
+DECLARE @sink int, @loop int = 0;
+WHILE @loop < 30
+BEGIN
+    SELECT @sink = COUNT(*) FROM dbo.ControlChild WHERE ControlId = @loop;
+    SELECT @sink = COUNT(*) FROM dbo.Control WHERE ControlId = @loop;
+    SELECT @sink = COUNT(*) FROM dbo.DuplicateIndexes WHERE CustomerId = @loop;
+    SELECT @sink = COUNT(*) FROM dbo.ChildUntrusted WHERE ControlId = @loop;
+    SELECT @sink = COUNT(*) FROM dbo.ChildDisabled WHERE ControlId = @loop;
+    SELECT @sink = COUNT(*) FROM dbo.GuidClusteredRandom WHERE Created > '2020-01-01';
+    SET @loop += 1;
+END
+GO
+
+-- IDX-005  Provoke a missing index suggestion. Filtering a wide-ish table on a
+-- column nothing indexes is what puts a row in the missing index DMVs.
+DECLARE @sink2 int, @n int = 0;
+WHILE @n < 25
+BEGIN
+    SELECT @sink2 = COUNT(*) FROM dbo.OverIndexed WHERE C9 = @n AND C8 = @n;
+    SELECT @sink2 = COUNT(*) FROM dbo.WastefulFillFactor WHERE Payload = 'nothing matches this';
+    SET @n += 1;
+END
+GO
+
 PRINT N'';
 PRINT N'MolehillHealthCheckFixture built. It is wrong on purpose.';
 PRINT N'';

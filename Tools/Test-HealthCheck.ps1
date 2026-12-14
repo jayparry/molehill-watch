@@ -59,8 +59,15 @@ if (-not (Test-Path $healthPath)) { throw "Cannot find the health check at $heal
 # Every check the fixture is built to trigger. Grows with each group of checks.
 $expected = @(
     'STR-001', 'STR-002', 'STR-003', 'STR-004', 'STR-005', 'STR-006', 'STR-007',
-    'STR-008', 'STR-009', 'STR-010', 'STR-011', 'STR-012', 'STR-013', 'STR-014'
+    'STR-008', 'STR-009', 'STR-010', 'STR-011', 'STR-012', 'STR-013', 'STR-014',
+    'IDX-001', 'IDX-002', 'IDX-003', 'IDX-004', 'IDX-005', 'IDX-006', 'IDX-007',
+    'IDX-008', 'IDX-009', 'IDX-010'
 )
+
+# The fixture is built seconds before it is tested, so its usage counters are hours old at most.
+# IDX-003 and IDX-004 refuse to speak on counters younger than @MinCounterDays, which is right in
+# the field and useless here, so the test lowers the bar. Nothing else about the run is changed.
+if (-not $Set.ContainsKey('MinCounterDays')) { $Set['MinCounterDays'] = 0 }
 
 if ($Rebuild) {
     if ($Database -ne 'MolehillHealthCheckFixture') { throw "-Rebuild only ever builds MolehillHealthCheckFixture, not $Database." }

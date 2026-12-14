@@ -49,6 +49,16 @@ DECLARE @SampleData bit = 0;        -- 1 reads application data to PROVE a colum
 DECLARE @IncludeInfo bit = 1;       -- 0 hides the merely informational findings
 DECLARE @MinRows bigint = 1000;     -- tables smaller than this are skipped by size-sensitive
                                     -- checks: a duplicate index on 40 rows is not a finding
+DECLARE @MinCounterDays int = 7;    -- "this index is never read" is only worth saying once the
+                                    -- usage counters have run long enough to mean something. Below
+                                    -- this many days those checks are skipped and say so, rather
+                                    -- than telling you to drop the index your month-end report uses.
+DECLARE @MaxIndexesForPhysical int = 300;   -- the one expensive call in the script is bounded.
+                                            -- Biggest indexes first; the rest are reported as
+                                            -- not checked rather than quietly left out.
+DECLARE @PhysicalStatsMode varchar(10) = 'LIMITED';  -- 'SAMPLED' also measures how full the pages
+                                            -- actually are, which is what proves a fill factor is
+                                            -- wasting space. It reads more, so it is not default.
 DECLARE @RunAnyway bit = 0;         -- TESTING ONLY. 1 runs this on a non-Azure instance. The
                                     -- Azure-specific checks are then skipped, not guessed.
 
@@ -116,7 +126,17 @@ INSERT #Check (CheckCode, Category, Title, BaseWeight, Class, Confidence) VALUES
  ('STR-011', 'Structure', N'Identity column is running out of room',      10.0, 'Action',  'High'),
  ('STR-012', 'Structure', N'Sequence is running out of room',              8.0, 'Action',  'High'),
  ('STR-013', 'Structure', N'Wide clustering key, copied into every index', 7.0, 'Warning', 'High'),
- ('STR-014', 'Structure', N'Clustered index is not unique',                5.0, 'Info',    'High');
+ ('STR-014', 'Structure', N'Clustered index is not unique',                5.0, 'Info',    'High'),
+ ('IDX-001', 'Indexing',  N'Duplicate index',                              9.0, 'Action',  'High'),
+ ('IDX-002', 'Indexing',  N'Index is a prefix of another, so redundant',    7.0, 'Warning', 'Medium'),
+ ('IDX-003', 'Indexing',  N'Index is written to but never read',            8.0, 'Warning', 'Medium'),
+ ('IDX-004', 'Indexing',  N'Index costs far more to maintain than it returns', 6.0, 'Warning', 'Medium'),
+ ('IDX-005', 'Indexing',  N'Missing index suggested by SQL Server',         5.0, 'Info',    'Low'),
+ ('IDX-006', 'Indexing',  N'Table carries a lot of indexes',                6.0, 'Warning', 'Medium'),
+ ('IDX-007', 'Indexing',  N'Index has a very wide INCLUDE list',            5.0, 'Warning', 'Medium'),
+ ('IDX-008', 'Indexing',  N'Tuning Advisor index left behind',              7.0, 'Action',  'High'),
+ ('IDX-009', 'Indexing',  N'Fill factor is giving away space',              6.0, 'Warning', 'Medium'),
+ ('IDX-010', 'Indexing',  N'Index is splitting pages heavily',              7.0, 'Warning', 'Medium');
 
 -- ============================================================= FINDINGS =====
 
@@ -177,13 +197,17 @@ CREATE TABLE #Idx (
     type_desc       nvarchar(60)  NOT NULL,
     is_unique       bit           NOT NULL,
     is_primary_key  bit           NOT NULL,
-    is_disabled     bit           NOT NULL,
-    fill_factor     tinyint       NOT NULL,
-    has_filter      bit           NOT NULL,
-    KeyColumns      nvarchar(max) NULL,
-    IncludedColumns nvarchar(max) NULL,
-    KeyColumnIds    varchar(max)  NULL,     -- '3,7,' - used for prefix matching
-    KeyBytes        int           NULL,
+    is_disabled       bit           NOT NULL,
+    fill_factor       tinyint       NOT NULL,
+    has_filter        bit           NOT NULL,
+    filter_definition nvarchar(max) NULL,
+    KeyColumns        nvarchar(max) NULL,
+    IncludedColumns   nvarchar(max) NULL,
+    KeyColumnIds      varchar(max)  NULL,   -- '3,7,' - prefix-matched, so key order matters
+    IncludeColumnIds  varchar(max)  NULL,   -- sorted by column id, so two indexes compare equal
+    IncludeCount      int           NOT NULL DEFAULT (0),
+    IncludeBytes      int           NOT NULL DEFAULT (0),
+    KeyBytes          int           NULL,
     PRIMARY KEY (object_id, index_id)
 );
 
@@ -227,11 +251,12 @@ END CATCH
 
 BEGIN TRY
     INSERT #Idx (object_id, index_id, IndexName, type_desc, is_unique, is_primary_key,
-                 is_disabled, fill_factor, has_filter, KeyColumns, IncludedColumns,
-                 KeyColumnIds, KeyBytes)
+                 is_disabled, fill_factor, has_filter, filter_definition, KeyColumns,
+                 IncludedColumns, KeyColumnIds, IncludeColumnIds, IncludeCount, IncludeBytes, KeyBytes)
     SELECT i.object_id, i.index_id, i.name, i.type_desc, i.is_unique, i.is_primary_key,
-           i.is_disabled, i.fill_factor, i.has_filter,
-           k.KeyColumns, inc.IncludedColumns, k.KeyColumnIds, k.KeyBytes
+           i.is_disabled, i.fill_factor, i.has_filter, i.filter_definition,
+           k.KeyColumns, inc.IncludedColumns, k.KeyColumnIds, inc.IncludeColumnIds,
+           ISNULL(inc.IncludeCount, 0), ISNULL(inc.IncludeBytes, 0), k.KeyBytes
     FROM sys.indexes i
     -- keys and includes are aggregated separately: SQL Server will not accept two ordered
     -- aggregates with different ORDER BY clauses in one scope, and the key order matters here
@@ -248,7 +273,14 @@ BEGIN TRY
           AND ic.is_included_column = 0
     ) k
     OUTER APPLY (
-        SELECT IncludedColumns = STRING_AGG(c.ColumnName, N', ') WITHIN GROUP (ORDER BY ic.index_column_id)
+        -- both aggregates are ordered by column id, not by position in the index: an INCLUDE list
+        -- has no meaningful order, and ordering both the same way is what lets two indexes with
+        -- the same includes written in a different order compare equal in IDX-001
+        SELECT IncludedColumns  = STRING_AGG(c.ColumnName, N', ') WITHIN GROUP (ORDER BY ic.column_id),
+               IncludeColumnIds = STRING_AGG(CAST(ic.column_id AS varchar(10)) + ',', '')
+                                  WITHIN GROUP (ORDER BY ic.column_id),
+               IncludeCount = COUNT(*),
+               IncludeBytes = SUM(c.max_length)
         FROM sys.index_columns ic
         JOIN #Col c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
         WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id
@@ -277,6 +309,163 @@ SELECT o.object_id,
        ClusterKeyBytes = (SELECT TOP 1 i.KeyBytes  FROM #Idx i WHERE i.object_id = o.object_id AND i.index_id = 1),
        ClusterUnique   = (SELECT TOP 1 i.is_unique FROM #Idx i WHERE i.object_id = o.object_id AND i.index_id = 1)
 FROM #Obj o;
+
+-- ------------------------------------------------------------ index usage ---
+-- How long these counters have been accumulating decides how much they are worth. They are reset
+-- when the database comes online, and on Azure SQL Database that includes a failover and a change
+-- of service tier - neither of which anybody necessarily noticed. An index that looks unused on a
+-- database that failed over on Tuesday is not evidence of anything, and every finding below that
+-- rests on these counters says so.
+
+DECLARE @CountersSince datetime = NULL;
+BEGIN TRY
+    SELECT @CountersSince = sqlserver_start_time FROM sys.dm_os_sys_info;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(counters)', N'Could not tell when the index usage counters were last reset, so the ' +
+                          N'"never read" findings rest on an unknown period: ' + ERROR_MESSAGE());
+END CATCH
+
+DECLARE @CounterDays int = CASE WHEN @CountersSince IS NULL THEN NULL
+                                ELSE DATEDIFF(day, @CountersSince, GETUTCDATE()) END;
+DECLARE @CounterNote nvarchar(400) =
+    CASE WHEN @CountersSince IS NULL
+         THEN N'Usage counters have been accumulating for an unknown period.'
+         ELSE N'Usage counters have been accumulating for ' + CAST(@CounterDays AS nvarchar(10)) +
+              N' day(s), since ' + CONVERT(nvarchar(20), @CountersSince, 120) + N' UTC. They reset ' +
+              N'when the database comes online, which on Azure includes a failover or a tier change.'
+    END;
+
+CREATE TABLE #IdxUse (
+    object_id        int    NOT NULL,
+    index_id         int    NOT NULL,
+    user_seeks       bigint NOT NULL,
+    user_scans       bigint NOT NULL,
+    user_lookups     bigint NOT NULL,
+    user_updates     bigint NOT NULL,
+    last_user_read   datetime NULL,
+    last_user_update datetime NULL,
+    PRIMARY KEY (object_id, index_id)
+);
+
+BEGIN TRY
+    INSERT #IdxUse (object_id, index_id, user_seeks, user_scans, user_lookups, user_updates,
+                    last_user_read, last_user_update)
+    SELECT s.object_id, s.index_id, s.user_seeks, s.user_scans, s.user_lookups, s.user_updates,
+           r.LastRead, s.last_user_update
+    FROM sys.dm_db_index_usage_stats s
+    CROSS APPLY (SELECT LastRead = MAX(d) FROM (VALUES (s.last_user_seek), (s.last_user_scan), (s.last_user_lookup)) v(d)) r
+    WHERE s.database_id = DB_ID()
+      AND EXISTS (SELECT 1 FROM #Obj o WHERE o.object_id = s.object_id);
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(index usage)', N'Index usage could not be read, so nothing below can say whether an index is used: ' + ERROR_MESSAGE());
+END CATCH
+
+-- --------------------------------------------------------- index activity ---
+-- Page splits live here. leaf_allocation_count counts leaf pages allocated, which is growth plus
+-- splits; on a table that is not growing it is splits, and that is what a fill factor is for.
+
+CREATE TABLE #IdxOp (
+    object_id                int    NOT NULL,
+    index_id                 int    NOT NULL,
+    leaf_allocation_count    bigint NOT NULL,
+    nonleaf_allocation_count bigint NOT NULL,
+    leaf_page_merge_count    bigint NOT NULL,
+    range_scan_count         bigint NOT NULL,
+    singleton_lookup_count   bigint NOT NULL,
+    row_lock_wait_in_ms      bigint NOT NULL,
+    PRIMARY KEY (object_id, index_id)
+);
+
+BEGIN TRY
+    INSERT #IdxOp (object_id, index_id, leaf_allocation_count, nonleaf_allocation_count,
+                   leaf_page_merge_count, range_scan_count, singleton_lookup_count, row_lock_wait_in_ms)
+    SELECT op.object_id, op.index_id,
+           SUM(op.leaf_allocation_count), SUM(op.nonleaf_allocation_count),
+           SUM(op.leaf_page_merge_count), SUM(op.range_scan_count),
+           SUM(op.singleton_lookup_count), SUM(op.row_lock_wait_in_ms)
+    FROM sys.dm_db_index_operational_stats(DB_ID(), NULL, NULL, NULL) op
+    WHERE EXISTS (SELECT 1 FROM #Obj o WHERE o.object_id = op.object_id)
+    GROUP BY op.object_id, op.index_id;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(index activity)', N'Index operational statistics could not be read, so page splits were not measured: ' + ERROR_MESSAGE());
+END CATCH
+
+-- -------------------------------------------------------- physical layout ---
+-- The one genuinely expensive call in the script, so it is bounded: biggest indexes first, and
+-- never more than @MaxIndexesForPhysical of them. Anything left out is reported as not checked
+-- rather than quietly dropped. LIMITED reads only the pages above the leaf. SAMPLED also measures
+-- how full the pages actually are, which is what turns "the fill factor is 70" into "and 28% of
+-- this index is empty space", at the cost of reading a good deal more.
+
+CREATE TABLE #IdxPhys (
+    object_id                      int    NOT NULL,
+    index_id                       int    NOT NULL,
+    avg_fragmentation_in_percent   float  NULL,
+    page_count                     bigint NULL,
+    avg_page_space_used_in_percent float  NULL,
+    record_count                   bigint NULL,
+    forwarded_record_count         bigint NULL,
+    PRIMARY KEY (object_id, index_id)
+);
+
+CREATE TABLE #PhysQueue (Seq int IDENTITY(1,1) PRIMARY KEY, object_id int NOT NULL, index_id int NOT NULL);
+
+DECLARE @PhysWanted int = 0, @PhysDone int = 0, @PhysFailed int = 0;
+
+BEGIN TRY
+    SELECT @PhysWanted = COUNT(*)
+    FROM #Idx i JOIN #Obj o ON o.object_id = i.object_id
+    WHERE i.is_disabled = 0 AND o.[Rows] >= @MinRows;
+
+    INSERT #PhysQueue (object_id, index_id)
+    SELECT TOP (@MaxIndexesForPhysical) i.object_id, i.index_id
+    FROM #Idx i JOIN #Obj o ON o.object_id = i.object_id
+    WHERE i.is_disabled = 0 AND o.[Rows] >= @MinRows
+    ORDER BY o.ReservedPages DESC, i.index_id;
+
+    DECLARE @pSeq int = 1, @pMax int = (SELECT ISNULL(MAX(Seq), 0) FROM #PhysQueue), @pObj int, @pIdx int;
+    WHILE @pSeq <= @pMax
+    BEGIN
+        SELECT @pObj = object_id, @pIdx = index_id FROM #PhysQueue WHERE Seq = @pSeq;
+        BEGIN TRY
+            INSERT #IdxPhys (object_id, index_id, avg_fragmentation_in_percent, page_count,
+                             avg_page_space_used_in_percent, record_count, forwarded_record_count)
+            SELECT ps.object_id, ps.index_id,
+                   MAX(ps.avg_fragmentation_in_percent), SUM(ps.page_count),
+                   AVG(ps.avg_page_space_used_in_percent), SUM(ps.record_count),
+                   SUM(ps.forwarded_record_count)
+            FROM sys.dm_db_index_physical_stats(DB_ID(), @pObj, @pIdx, NULL, @PhysicalStatsMode) ps
+            WHERE ps.alloc_unit_type_desc = N'IN_ROW_DATA'
+            GROUP BY ps.object_id, ps.index_id;
+            SET @PhysDone += 1;
+        END TRY
+        BEGIN CATCH
+            SET @PhysFailed += 1;
+        END CATCH
+        SET @pSeq += 1;
+    END
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(physical stats)', N'The physical layout of the indexes could not be read: ' + ERROR_MESSAGE());
+END CATCH
+
+IF @PhysWanted > @MaxIndexesForPhysical
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(physical stats)', N'Only the ' + CAST(@MaxIndexesForPhysical AS nvarchar(10)) +
+            N' largest of ' + CAST(@PhysWanted AS nvarchar(10)) + N' indexes were measured, to keep ' +
+            N'the cost of the run down. Raise @MaxIndexesForPhysical to cover the rest.');
+
+IF @PhysFailed > 0
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(physical stats)', CAST(@PhysFailed AS nvarchar(10)) + N' index(es) could not be measured, ' +
+            N'usually because they were being rebuilt or were dropped while this ran.');
 
 -- ================================================ STRUCTURE AND INTEGRITY ===
 
@@ -570,6 +759,356 @@ BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('STR-014', ERROR_MESSAGE());
 END CATCH
 
+-- ============================================================= INDEXING =====
+-- Three of these rest on the usage counters, and the usage counters rest on how long the database
+-- has been up. @CounterNote is attached to every one of them for that reason: "this index has
+-- never been read" means nothing at all without "...in the N days since the counters were reset".
+
+-- IDX-001  Duplicate indexes: same key columns in the same order, same INCLUDE list, same filter.
+-- Both are maintained on every insert, update and delete. Only one of them can ever be used.
+BEGIN TRY
+    ;WITH grp AS (
+        SELECT i.object_id, i.index_id, i.IndexName, i.KeyColumns, i.IncludedColumns,
+               i.KeyColumnIds, i.IncludeColumnIds, i.filter_definition,
+               i.is_unique, i.is_primary_key,
+               Dupes = COUNT(*) OVER (PARTITION BY i.object_id, i.KeyColumnIds,
+                                      ISNULL(i.IncludeColumnIds, ''), ISNULL(i.filter_definition, N'')),
+               Rn    = ROW_NUMBER() OVER (PARTITION BY i.object_id, i.KeyColumnIds,
+                                          ISNULL(i.IncludeColumnIds, ''), ISNULL(i.filter_definition, N'')
+                                          ORDER BY i.is_primary_key DESC, i.is_unique DESC, i.index_id)
+        FROM #Idx i
+        WHERE i.index_id > 0 AND i.is_disabled = 0 AND i.KeyColumnIds IS NOT NULL
+    )
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation, FixScript)
+    SELECT 'IDX-001', o.FullName + N'.' + QUOTENAME(d.IndexName), o.[Rows],
+           N'This index is an exact duplicate of ' + QUOTENAME(k.IndexName) + N' on the same table: ' +
+           N'the same key columns in the same order, the same INCLUDE list and the same filter.',
+           N'Keys: ' + ISNULL(d.KeyColumns, N'(none)') +
+           N'. Includes: ' + ISNULL(d.IncludedColumns, N'(none)') +
+           N'. Duplicates in this group: ' + CAST(d.Dupes AS nvarchar(10)) + N'.',
+           CASE WHEN d.is_primary_key = 1 OR d.is_unique = 1
+                THEN N'Both indexes are maintained on every write, and only one of them can ever be chosen. This one is unique or backs a primary key, so check whether a constraint depends on it before dropping anything: the right statement may be ALTER TABLE ... DROP CONSTRAINT rather than DROP INDEX.'
+                ELSE N'Both indexes are maintained on every insert, update and delete, and only one of them can ever be chosen by the optimiser. Drop this one and keep ' + QUOTENAME(k.IndexName) + N'. Check first that nothing names it in an index hint.' END,
+           CASE WHEN d.is_primary_key = 1 OR d.is_unique = 1 THEN NULL
+                ELSE N'DROP INDEX ' + QUOTENAME(d.IndexName) + N' ON ' + o.FullName + N';' END
+    FROM grp d
+    JOIN grp k ON k.object_id = d.object_id
+              AND k.KeyColumnIds = d.KeyColumnIds
+              AND ISNULL(k.IncludeColumnIds, '') = ISNULL(d.IncludeColumnIds, '')
+              AND ISNULL(k.filter_definition, N'') = ISNULL(d.filter_definition, N'')
+              AND k.Rn = 1
+    JOIN #Obj o ON o.object_id = d.object_id
+    WHERE d.Rn > 1;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-001', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-002  One index whose key columns are the leading columns of another. The narrower one is
+-- usually redundant, because an index on (A, B) can answer anything an index on (A) can.
+-- Only flagged where the narrow one's INCLUDE columns are all present in the wider one too,
+-- otherwise it is not redundant at all and saying so would be wrong.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation, FixScript)
+    SELECT 'IDX-002', o.FullName + N'.' + QUOTENAME(a.IndexName), o.[Rows],
+           N'The key columns of this index are the leading columns of ' + QUOTENAME(sup.IndexName) +
+           N', which can answer anything this one can.',
+           N'This index: ' + ISNULL(a.KeyColumns, N'') +
+           N'. The wider one: ' + ISNULL(sup.KeyColumns, N'') +
+           N'. Reads here since the counters reset: ' + FORMAT(ISNULL(u.user_seeks + u.user_scans + u.user_lookups, 0), 'N0') +
+           N'. ' + @CounterNote,
+           N'Consider dropping the narrower index and letting the wider one serve both. It is a ' +
+           N'judgement rather than a certainty: the narrower index has fewer pages, so it is cheaper ' +
+           N'to scan, and if it is doing heavy range scans that may be worth keeping. Check the read ' +
+           N'counts above before acting.',
+           N'DROP INDEX ' + QUOTENAME(a.IndexName) + N' ON ' + o.FullName + N';'
+    FROM #Idx a
+    JOIN #Obj o ON o.object_id = a.object_id
+    LEFT JOIN #IdxUse u ON u.object_id = a.object_id AND u.index_id = a.index_id
+    CROSS APPLY (
+        SELECT TOP 1 b.IndexName, b.KeyColumns
+        FROM #Idx b
+        WHERE b.object_id = a.object_id
+          AND b.index_id <> a.index_id
+          AND b.is_disabled = 0
+          AND b.KeyColumnIds IS NOT NULL
+          AND LEN(b.KeyColumnIds) > LEN(a.KeyColumnIds)
+          AND b.KeyColumnIds LIKE a.KeyColumnIds + '%'
+          AND ISNULL(b.filter_definition, N'') = ISNULL(a.filter_definition, N'')
+          AND NOT EXISTS (
+                SELECT 1 FROM sys.index_columns aic
+                WHERE aic.object_id = a.object_id AND aic.index_id = a.index_id
+                  AND aic.is_included_column = 1
+                  AND NOT EXISTS (SELECT 1 FROM sys.index_columns bic
+                                  WHERE bic.object_id = b.object_id AND bic.index_id = b.index_id
+                                    AND bic.column_id = aic.column_id)
+              )
+        ORDER BY LEN(b.KeyColumnIds), b.index_id
+    ) sup
+    WHERE a.index_id > 1
+      AND a.is_disabled = 0
+      AND a.is_unique = 0
+      AND a.is_primary_key = 0
+      AND a.KeyColumnIds IS NOT NULL
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-002', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-003  Written to, never read. The index is being maintained on every write and has returned
+-- nothing. Unique indexes and primary keys are left out: they are doing a second job.
+--
+-- Gated on the age of the counters, and this matters more than it looks. On a database that failed
+-- over this morning EVERY index has been written and none read, so without the gate this check
+-- reports the whole schema as dead weight. Telling a client to drop an index that only a month-end
+-- report uses is the most expensive mistake this script could make, so it would rather say nothing.
+IF ISNULL(@CounterDays, -1) < @MinCounterDays
+    INSERT #NotChecked (CheckCode, Reason)
+    SELECT v.Code, N'The usage counters are only ' +
+           ISNULL(CAST(@CounterDays AS nvarchar(10)), N'an unknown number of') + N' day(s) old, which is ' +
+           N'under the ' + CAST(@MinCounterDays AS nvarchar(10)) + N' days this check needs to mean ' +
+           N'anything. Every index looks unread on a database that has just come online. Lower ' +
+           N'@MinCounterDays only if you know the counters cover a full business cycle.'
+    FROM (VALUES ('IDX-003'), ('IDX-004')) v(Code);
+
+BEGIN TRY
+    IF ISNULL(@CounterDays, -1) >= @MinCounterDays
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation, FixScript)
+    SELECT 'IDX-003', o.FullName + N'.' + QUOTENAME(i.IndexName), o.[Rows],
+           N'This index has been maintained ' + FORMAT(u.user_updates, 'N0') +
+           N' time(s) and read none at all.',
+           N'Seeks, scans and lookups: 0. Writes: ' + FORMAT(u.user_updates, 'N0') +
+           N'. Last written: ' + ISNULL(CONVERT(nvarchar(20), u.last_user_update, 120), N'never') +
+           N'. ' + @CounterNote,
+           N'A nonclustered index that is never read is pure cost: it is maintained on every insert, ' +
+           N'update and delete of the table, it takes space, and it slows down the writes. Before ' +
+           N'dropping it, make sure the period above covers a full business cycle. An index used ' +
+           N'only by a month-end report looks exactly like this on the 3rd of the month.',
+           N'DROP INDEX ' + QUOTENAME(i.IndexName) + N' ON ' + o.FullName + N';'
+    FROM #Idx i
+    JOIN #Obj o    ON o.object_id = i.object_id
+    JOIN #IdxUse u ON u.object_id = i.object_id AND u.index_id = i.index_id
+    WHERE i.index_id > 1
+      AND i.is_disabled = 0
+      AND i.is_unique = 0
+      AND i.is_primary_key = 0
+      AND u.user_seeks + u.user_scans + u.user_lookups = 0
+      AND u.user_updates > 0
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-003', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-004  Read occasionally, maintained constantly. Not unused, just not worth what it costs.
+-- Gated on the age of the counters for the same reason as IDX-003.
+BEGIN TRY
+    IF ISNULL(@CounterDays, -1) >= @MinCounterDays
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'IDX-004', o.FullName + N'.' + QUOTENAME(i.IndexName), o.[Rows],
+           N'This index is written to roughly ' +
+           FORMAT(u.user_updates / NULLIF(u.user_seeks + u.user_scans + u.user_lookups, 0), 'N0') +
+           N' times for every one time it is read.',
+           N'Reads: ' + FORMAT(u.user_seeks + u.user_scans + u.user_lookups, 'N0') +
+           N'. Writes: ' + FORMAT(u.user_updates, 'N0') + N'. ' + @CounterNote,
+           N'Worth asking whether the queries it serves justify the write cost, or whether they ' +
+           N'would be fast enough on an index that already exists. This is a trade-off to weigh, ' +
+           N'not a defect: a ratio like this is perfectly reasonable if the read it serves is the ' +
+           N'one that matters.'
+    FROM #Idx i
+    JOIN #Obj o    ON o.object_id = i.object_id
+    JOIN #IdxUse u ON u.object_id = i.object_id AND u.index_id = i.index_id
+    WHERE i.index_id > 1
+      AND i.is_disabled = 0
+      AND i.is_unique = 0
+      AND i.is_primary_key = 0
+      AND u.user_seeks + u.user_scans + u.user_lookups > 0
+      AND u.user_updates > 1000
+      AND u.user_updates > 100 * (u.user_seeks + u.user_scans + u.user_lookups)
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-004', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-005  What SQL Server wishes it had. These are SUGGESTIONS and nothing more: the engine
+-- records what would have helped one query, with no idea what indexes already exist, no sense of
+-- write cost, and no attempt to combine them. Acting on them unread is how a table ends up with
+-- nineteen indexes. Reported Info, Confidence Low, deliberately.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation, FixScript)
+    SELECT TOP (15) 'IDX-005', o.FullName, o.[Rows],
+           N'SQL Server recorded that an index on ' +
+           ISNULL(d.equality_columns, N'') +
+           ISNULL(CASE WHEN d.equality_columns IS NOT NULL AND d.inequality_columns IS NOT NULL THEN N', ' ELSE N'' END, N'') +
+           ISNULL(d.inequality_columns, N'') +
+           N' would have helped queries it ran.',
+           N'Estimated improvement: ' + FORMAT(gs.avg_user_impact, 'N0') + N'% on ' +
+           FORMAT(gs.user_seeks + gs.user_scans, 'N0') + N' query execution(s). Average cost of ' +
+           N'those queries: ' + FORMAT(gs.avg_total_user_cost, 'N2') +
+           N'. Existing indexes on this table: ' + CAST(ti.NcCount AS nvarchar(10)) + N'.',
+           N'Treat this as a question, not an answer. SQL Server suggests one index per query shape, ' +
+           N'knows nothing about the indexes already on the table, and never counts the cost of ' +
+           N'maintaining what it asks for. Look at whether an existing index could be widened by a ' +
+           N'column instead, and at whether the query itself is the problem. The statement below is ' +
+           N'what the engine asked for, not what should necessarily be created.',
+           N'CREATE NONCLUSTERED INDEX [IX_' + REPLACE(REPLACE(REPLACE(o.TableName, N' ', N'_'), N'[', N''), N']', N'') +
+           N'_suggested] ON ' + o.FullName + N' (' +
+           ISNULL(d.equality_columns, N'') +
+           ISNULL(CASE WHEN d.equality_columns IS NOT NULL AND d.inequality_columns IS NOT NULL THEN N', ' ELSE N'' END, N'') +
+           ISNULL(d.inequality_columns, N'') + N')' +
+           ISNULL(N' INCLUDE (' + d.included_columns + N')', N'') + N';'
+    FROM sys.dm_db_missing_index_group_stats gs
+    JOIN sys.dm_db_missing_index_groups g  ON g.index_group_handle = gs.group_handle
+    JOIN sys.dm_db_missing_index_details d ON d.index_handle = g.index_handle
+    JOIN #Obj o      ON o.object_id = d.object_id
+    JOIN #TableIdx ti ON ti.object_id = d.object_id
+    WHERE d.database_id = DB_ID()
+    ORDER BY gs.avg_total_user_cost * gs.avg_user_impact * (gs.user_seeks + gs.user_scans) DESC;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-005', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-006  A lot of indexes on one table. Every one of them is maintained on every write.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'IDX-006', o.FullName, o.[Rows],
+           N'This table carries ' + CAST(ti.NcCount AS nvarchar(10)) + N' nonclustered indexes.',
+           N'Rows: ' + FORMAT(o.[Rows], 'N0') + N'. Writes across all its indexes since the counters ' +
+           N'reset: ' + FORMAT(ISNULL(w.Writes, 0), 'N0') + N'. ' + @CounterNote,
+           N'Every one of them is updated on every insert and delete, and on any update that touches ' +
+           N'their columns. Read the duplicate and redundant index findings for this table first, ' +
+           N'then the never-read ones: between them they usually account for most of the count.'
+    FROM #Obj o
+    JOIN #TableIdx ti ON ti.object_id = o.object_id
+    OUTER APPLY (SELECT Writes = SUM(u.user_updates) FROM #IdxUse u WHERE u.object_id = o.object_id) w
+    WHERE ti.NcCount >= 8
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-006', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-007  An INCLUDE list wide enough that the index is most of a copy of the table.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'IDX-007', o.FullName + N'.' + QUOTENAME(i.IndexName), o.[Rows],
+           N'This index includes ' + CAST(i.IncludeCount AS nvarchar(10)) + N' columns beyond its key, ' +
+           N'adding roughly ' + CAST(i.IncludeBytes AS nvarchar(10)) + N' bytes to every row of it.',
+           N'Keys: ' + ISNULL(i.KeyColumns, N'') + N'. Includes: ' + ISNULL(i.IncludedColumns, N'') + N'.',
+           N'A wide INCLUDE list makes the index a second copy of much of the table, which costs ' +
+           N'space and makes every write more expensive. It is sometimes exactly right, when one ' +
+           N'important query needs covering. It is more often a missing-index suggestion that was ' +
+           N'created without being read.'
+    FROM #Idx i
+    JOIN #Obj o ON o.object_id = i.object_id
+    WHERE i.index_id > 1
+      AND i.is_disabled = 0
+      AND (i.IncludeCount >= 8 OR i.IncludeBytes >= 1000)
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-007', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-008  Database Engine Tuning Advisor output, left in place. The underscore is a wildcard in
+-- LIKE, hence the ESCAPE: without it this matches far more than it should.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation, FixScript)
+    SELECT 'IDX-008', o.FullName + N'.' + QUOTENAME(i.IndexName), o.[Rows],
+           N'This index was created by the Database Engine Tuning Advisor and never renamed, so it ' +
+           N'is almost certainly a trial that was never cleaned up.',
+           N'Keys: ' + ISNULL(i.KeyColumns, N'') + N'. Includes: ' + ISNULL(i.IncludedColumns, N'(none)') +
+           N'. Reads since the counters reset: ' + FORMAT(ISNULL(u.user_seeks + u.user_scans + u.user_lookups, 0), 'N0') + N'.',
+           N'Tuning Advisor recommendations are generated against a captured workload and applied ' +
+           N'wholesale. Decide whether this one earns its place on the evidence of the read counts, ' +
+           N'then either drop it or give it a name that says what it is for.',
+           N'DROP INDEX ' + QUOTENAME(i.IndexName) + N' ON ' + o.FullName + N';'
+    FROM #Idx i
+    JOIN #Obj o ON o.object_id = i.object_id
+    LEFT JOIN #IdxUse u ON u.object_id = i.object_id AND u.index_id = i.index_id
+    WHERE i.index_id > 1
+      AND i.IndexName LIKE N'\_dta\_%' ESCAPE N'\';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-008', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-009  A fill factor that is giving space away for nothing. Free space left in every page is
+-- the right answer for an index that splits; it is wasted storage, wasted memory and extra reads
+-- for one that does not.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'IDX-009', o.FullName + N'.' + QUOTENAME(ISNULL(i.IndexName, N'(heap)')), o.[Rows],
+           N'The fill factor is ' + CAST(i.fill_factor AS nvarchar(10)) + N', so ' +
+           CAST(100 - i.fill_factor AS nvarchar(10)) + N'% of every page is deliberately left empty, ' +
+           N'but this index is barely splitting.',
+           N'Pages: ' + FORMAT(ISNULL(p.page_count, 0), 'N0') +
+           N'. Leaf pages allocated since the counters reset: ' + FORMAT(ISNULL(op.leaf_allocation_count, 0), 'N0') +
+           N'. Roughly ' + FORMAT(ISNULL(p.page_count, 0) * 8.0 / 1024.0 * (100 - i.fill_factor) / 100.0, 'N1') +
+           N' MB is being held empty' +
+           ISNULL(N'. Pages are actually ' + FORMAT(p.avg_page_space_used_in_percent, 'N1') + N'% full', N'') + N'.',
+           N'Free space in a page exists to absorb an insert into the middle of the index without ' +
+           N'splitting it. Where there are no splits to absorb, it costs storage, buys more pages ' +
+           N'into memory for the same rows, and makes every scan read more. Raise the fill factor ' +
+           N'towards 100 for an index that is appended to or read-only. Run with ' +
+           N'@PhysicalStatsMode = ''SAMPLED'' to measure how full the pages really are.'
+    FROM #Idx i
+    JOIN #Obj o      ON o.object_id = i.object_id
+    LEFT JOIN #IdxPhys p ON p.object_id = i.object_id AND p.index_id = i.index_id
+    LEFT JOIN #IdxOp op  ON op.object_id = i.object_id AND op.index_id = i.index_id
+    WHERE i.is_disabled = 0
+      AND i.fill_factor BETWEEN 1 AND 79
+      AND ISNULL(p.page_count, 0) >= 100
+      AND ISNULL(op.leaf_allocation_count, 0) < ISNULL(p.page_count, 0) / 10
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-009', ERROR_MESSAGE());
+END CATCH
+
+-- IDX-010  The opposite case: an index splitting pages hard with no free space to absorb it.
+-- A page split is not free. The page is read, a new one allocated, half the rows moved, both
+-- pages written, and every one of those is logged. This is the measurement the GUID findings
+-- rest on, so it is reported on its own first.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'IDX-010', o.FullName + N'.' + QUOTENAME(ISNULL(i.IndexName, N'(heap)')), o.[Rows],
+           N'This index has allocated ' + FORMAT(op.leaf_allocation_count, 'N0') +
+           N' leaf pages against a current size of ' + FORMAT(ISNULL(p.page_count, 0), 'N0') +
+           N' pages, at a fill factor of ' +
+           CASE WHEN i.fill_factor IN (0, 100) THEN N'100 (no free space at all)'
+                ELSE CAST(i.fill_factor AS nvarchar(10)) END + N'.',
+           N'Leaf allocations: ' + FORMAT(op.leaf_allocation_count, 'N0') +
+           N'. Page merges: ' + FORMAT(op.leaf_page_merge_count, 'N0') +
+           N'. Pages now: ' + FORMAT(ISNULL(p.page_count, 0), 'N0') +
+           N'. Fragmentation: ' + FORMAT(ISNULL(p.avg_fragmentation_in_percent, 0), 'N1') + N'%. ' + @CounterNote,
+           N'Pages are being allocated far faster than the index is growing, which means rows are ' +
+           N'arriving in the middle of it and splitting pages that were already full. The lever is ' +
+           N'the fill factor: free space in each page absorbs those inserts without a split. Work ' +
+           N'out the insert rate between maintenance windows and set the fill factor to leave room ' +
+           N'for it. Note that REORGANIZE removes exactly the free space that was preventing the ' +
+           N'splits, so on an index like this it makes the problem worse rather than better.'
+    FROM #Idx i
+    JOIN #Obj o   ON o.object_id = i.object_id
+    JOIN #IdxOp op ON op.object_id = i.object_id AND op.index_id = i.index_id
+    JOIN #IdxPhys p ON p.object_id = i.object_id AND p.index_id = i.index_id
+    WHERE i.is_disabled = 0
+      AND p.page_count >= 100
+      AND op.leaf_allocation_count >= 100
+      -- Both conditions are needed, and the pair is the whole point. Leaf allocations alone just
+      -- mean the index grew, and a clean bulk load in key order allocates a page for every page it
+      -- ends up with. Fragmentation alone can be the leftovers of a delete. Pages allocated AND
+      -- left out of order together mean rows arrived in the middle of a full index and split it.
+      AND p.avg_fragmentation_in_percent >= 30
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('IDX-010', ERROR_MESSAGE());
+END CATCH
+
 -- ============================================================== SCORING =====
 -- Impact is not the same thing as how bad the check is. The same mistake on a 200-row lookup table
 -- and on a 90-million-row table is not the same problem, so weight is scaled by the size of what it
@@ -591,13 +1130,19 @@ CROSS APPLY (SELECT Scale = CASE WHEN f.RowsForScale IS NULL THEN 1.0
                                  ELSE u.Unclamped END) s
 CROSS APPLY (SELECT Raw = CAST(c.BaseWeight AS float) * 10.0 * s.Scale) v;
 
+-- The overall score decays rather than subtracting, and that is deliberate. Subtracting hits zero
+-- on any database with a few dozen real problems, and then it stops telling you anything: a
+-- database with forty findings and one with four hundred both score nothing, when the difference
+-- between them is the whole story. Decaying keeps the number meaningful at the bad end, which is
+-- where it is most likely to be read.
 DECLARE @Deduction decimal(10,2) = (
     SELECT ISNULL(SUM(CASE c.Class WHEN 'Action'  THEN f.Impact / 8.0
                                    WHEN 'Warning' THEN f.Impact / 30.0
                                    ELSE 0 END), 0)
     FROM #Finding f JOIN #Check c ON c.CheckCode = f.CheckCode
 );
-DECLARE @Score int = CASE WHEN @Deduction >= 100 THEN 0 ELSE CAST(ROUND(100 - @Deduction, 0) AS int) END;
+DECLARE @Score int = CAST(ROUND(100.0 * EXP(-CAST(@Deduction AS float) / 60.0), 0) AS int);
+IF @Score < 1 SET @Score = 1;
 DECLARE @Band nvarchar(30) =
     CASE WHEN @Score >= 85 THEN N'Good'
          WHEN @Score >= 70 THEN N'Fair'
@@ -621,6 +1166,9 @@ SELECT  [Health check]      = N'Azure SQL Database - database design review',
         [Mode]              = CASE WHEN @SampleData = 1
                                    THEN N'Metadata AND data sampling - application data WAS read'
                                    ELSE N'Metadata only - no application data was read' END,
+        [Usage counters]    = @CounterNote,
+        [Indexes measured]  = CAST(@PhysDone AS nvarchar(10)) + N' of ' + CAST(@PhysWanted AS nvarchar(10)) +
+                              N' (' + @PhysicalStatsMode + N')',
         [Score out of 100]  = @Score,
         [Band]              = @Band,
         [Deduction]         = @Deduction,
@@ -628,7 +1176,11 @@ SELECT  [Health check]      = N'Azure SQL Database - database design review',
         [Checks not run]    = (SELECT COUNT(*) FROM #NotChecked),
         [Run at UTC]        = @StartedAt,
         [Seconds]           = CAST(DATEDIFF(millisecond, @StartedAt, SYSUTCDATETIME()) / 1000.0 AS decimal(8,2)),
-        [Note]              = N'The score summarises THESE checks. It is not a verdict on the database, and a high score does not mean there is nothing wrong.';
+        [Note]              = N'Score is 100 * EXP(-deduction / 60), where each Action finding ' +
+                              N'contributes its impact over 8 and each Warning its impact over 30. ' +
+                              N'It summarises THESE checks and is not a verdict on the database: a ' +
+                              N'high score does not mean there is nothing wrong, only that nothing ' +
+                              N'here found it. Read grid 4 before trusting a good one.';
 
 -- ========================================================= RESULT SET 2 =====
 
