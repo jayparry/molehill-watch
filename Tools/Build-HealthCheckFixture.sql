@@ -437,6 +437,45 @@ END
 GO
 
 -- ---------------------------------------------------------------------------
+-- KEY-002  The sensible form of a GUID key: sequential, so inserts land at the
+-- end. Still 16 bytes copied into every nonclustered index, which is the only
+-- thing the check should have to say about it.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.GuidClusteredSequential (
+    Id      uniqueidentifier NOT NULL CONSTRAINT DF_GuidSeq_Id DEFAULT (NEWSEQUENTIALID()),
+    Created datetime2(3) NOT NULL CONSTRAINT DF_GuidSeq_Created DEFAULT (SYSUTCDATETIME()),
+    Payload char(100) NOT NULL
+);
+GO
+CREATE UNIQUE CLUSTERED INDEX CIX_GuidClusteredSequential ON dbo.GuidClusteredSequential (Id);
+CREATE NONCLUSTERED INDEX IX_GuidClusteredSequential_Created ON dbo.GuidClusteredSequential (Created);
+GO
+INSERT dbo.GuidClusteredSequential (Payload)
+SELECT TOP (3000) 'q' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
+-- KEY-003  A GUID in the key of a NONCLUSTERED index, which splits for the
+-- same reason and carries the clustering key as well.
+-- KEY-004  ...on a table that stores several GUID columns, where the row width
+-- is the point rather than any one of them.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.GuidHeavy (
+    GuidHeavyId   int IDENTITY(1,1) NOT NULL CONSTRAINT PK_GuidHeavy PRIMARY KEY CLUSTERED,
+    ExternalRef   uniqueidentifier NOT NULL CONSTRAINT DF_GuidHeavy_ExternalRef DEFAULT (NEWID()),
+    TenantRef     uniqueidentifier NOT NULL CONSTRAINT DF_GuidHeavy_TenantRef DEFAULT (NEWID()),
+    CorrelationId uniqueidentifier NOT NULL CONSTRAINT DF_GuidHeavy_CorrelationId DEFAULT (NEWID()),
+    SessionId     uniqueidentifier NULL,
+    Payload       varchar(100) NOT NULL
+);
+GO
+CREATE NONCLUSTERED INDEX IX_GuidHeavy_ExternalRef ON dbo.GuidHeavy (ExternalRef);
+GO
+INSERT dbo.GuidHeavy (Payload)
+SELECT TOP (3000) 'g' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
 -- Make the database look USED, not merely new.
 --
 -- Without this every index in the fixture has been written to and never read,

@@ -61,7 +61,8 @@ $expected = @(
     'STR-001', 'STR-002', 'STR-003', 'STR-004', 'STR-005', 'STR-006', 'STR-007',
     'STR-008', 'STR-009', 'STR-010', 'STR-011', 'STR-012', 'STR-013', 'STR-014',
     'IDX-001', 'IDX-002', 'IDX-003', 'IDX-004', 'IDX-005', 'IDX-006', 'IDX-007',
-    'IDX-008', 'IDX-009', 'IDX-010'
+    'IDX-008', 'IDX-009', 'IDX-010',
+    'KEY-001', 'KEY-002', 'KEY-003', 'KEY-004'
 )
 
 # The fixture is built seconds before it is tested, so its usage counters are hours old at most.
