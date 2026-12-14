@@ -35,6 +35,15 @@
    Catalog views (sys.tables, sys.columns, sys.indexes and their relatives)
    and the index DMVs. No application data in the default mode.
 
+ ONE THING TO KNOW ABOUT RUNNING IT TWICE
+   With @SampleData on, this script reads every table once. That read is
+   recorded by SQL Server like any other, so on a LATER run those tables are
+   no longer "never read". Within a single run it is safe - the usage figures
+   are captured before the sampling starts - but the first run against a
+   database is the one whose never-read findings are untouched by the act of
+   looking. In the default mode nothing is read and the question does not
+   arise.
+
  Safe to re-run, and safe to run on a production database in working hours.
 ===============================================================================
 */

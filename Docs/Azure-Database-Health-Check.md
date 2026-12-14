@@ -134,6 +134,13 @@ shape. It does not know what indexes already exist, never counts the cost of mai
 asks for, and makes no attempt to combine its own suggestions. They are reported as information at
 low confidence, and acting on them unread is how a table ends up with nineteen indexes.
 
+**Running it twice in sampling mode is not the same as running it once.** With `@SampleData` on,
+the script reads every table, and SQL Server records that read like any other. So on a second run
+those tables are no longer "never read". Within a single run it is safe, because the usage figures
+are captured before the sampling starts, but the first run against a database is the one whose
+never-read findings are untouched by the act of looking. In the default mode nothing is read and
+the question does not arise.
+
 **The code checks read text.** A `SELECT *` inside a comment reads the same as a real one, and a
 comment saying "no `SET NOCOUNT ON` here" contains the words and silences that check. Those checks
 are marked accordingly. Where a finding could be read from the catalog instead of from text, it is.

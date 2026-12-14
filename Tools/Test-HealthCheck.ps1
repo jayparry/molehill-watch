@@ -98,6 +98,15 @@ if (-not $Set.ContainsKey('EmptyTableDays')) { $Set['EmptyTableDays'] = 0 }
 if (-not $Set.ContainsKey('StaleStatsDays'))    { $Set['StaleStatsDays'] = 0 }
 if (-not $Set.ContainsKey('MinCompressibleMB')) { $Set['MinCompressibleMB'] = 1 }
 
+# An assertion run always starts from a fresh fixture, whether or not -Rebuild was asked for.
+# OLD-004 is "written to but never read", and a previous run with sampling on READ every table in
+# the database, so the second run in a row would find it no longer true and fail for a reason that
+# has nothing to do with the code. A test that passes on alternate runs is not a test.
+if (-not $NoAssert -and $Database -eq 'MolehillHealthCheckFixture' -and -not $Rebuild) {
+    Write-Host 'Rebuilding the fixture first: asserting needs a known starting state.' -ForegroundColor DarkGray
+    $Rebuild = $true
+}
+
 if ($Rebuild) {
     if ($Database -ne 'MolehillHealthCheckFixture') { throw "-Rebuild only ever builds MolehillHealthCheckFixture, not $Database." }
     Write-Host "Rebuilding $Database ..." -ForegroundColor DarkGray
