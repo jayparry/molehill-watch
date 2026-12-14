@@ -1,0 +1,203 @@
+# What the database review needs, for whoever approves it
+
+A Molehill Data Services **database review** looks at how one Azure SQL database is **built**:
+its indexing, its keys, its data types, the names, what has been left behind, the code in it and
+its settings. It is **read-only**: it installs nothing, writes nothing, changes no setting, and in
+its default mode cannot read a single row of your data.
+
+It is one T-SQL script. Nobody signs in to anything, nothing is installed, and the whole run takes
+seconds. You can read the script before it is run, and we would rather you did.
+
+This is a different review from the **estate health check**, which looks at an instance:
+configuration, backups, maintenance, recoverability, versions. On Azure SQL Database there is no
+instance in that sense, which is exactly why this one exists.
+
+## The short version
+
+One database user, in no privileged role, with **two permissions**. No `db_owner`, no
+`db_datareader`, no fixed role of any kind, and no ability to read your application data.
+
+```sql
+CREATE USER [mds_review] WITH PASSWORD = '...';   -- or FROM EXTERNAL PROVIDER for Entra ID
+
+GRANT VIEW DATABASE STATE TO [mds_review];
+GRANT VIEW DEFINITION     TO [mds_review];
+
+-- No role membership. No SELECT. Stop here.
+```
+
+That is less than the account used for Molehill Watch monitoring, and less than the estate health
+check asks for.
+
+## What it looks at
+
+| Area | Examples of what it reports |
+|------|-----------------------------|
+| **Structure** | Heaps, missing primary keys, constraints that are disabled or that the optimiser no longer trusts, foreign keys with nothing indexing the child side, identity columns running out of room |
+| **Indexing** | Duplicate indexes, indexes made redundant by a wider one, indexes written to but never read, what SQL Server says is missing, fill factors giving away space, indexes splitting pages |
+| **Keys** | GUID keys, what they cost here in bytes and in page splits, and the fill factor question that follows |
+| **Data types** | Deprecated types, money held in float, unbounded columns, fixed-width padding, collations that disagree with each other, and widths nobody chose |
+| **Naming** | Reserved words, names that cannot be written without brackets, `sp_` procedures, constraints SQL Server had to name itself, invisible characters |
+| **Leftovers** | Tables whose names say backup or copy, two tables with identical columns, empty tables, tables written to but never read, empty schemas |
+| **Code** | `SELECT *`, scalar functions that cannot be inlined, multi-statement table functions, cursors, `NOLOCK`, dynamic SQL built by concatenation, views stacked on views, modules referring to objects that no longer exist |
+| **Settings** | Compatibility level, scoped configurations changed from default, automatic statistics, Query Store, stale statistics, large uncompressed tables |
+
+## What you get back
+
+Five grids, in this order.
+
+1. **Run header** - what was reviewed, in which mode, how long it took, and a score out of 100
+2. **Category summary** - where the problems are concentrated
+3. **Findings** - the report, ordered by measured impact. This is the one to read
+4. **Not checked** - every check that could not run, and why
+5. **Fix scripts** - generated statements, to read before running
+
+Each finding carries three things that are deliberately kept apart:
+
+- **Impact**, a number out of 100. It is **not** how bad the check is. The same mistake on a
+  200-row lookup table and on a 90-million-row table is not the same problem, so the weight of
+  each check is scaled by the size of what it was found on
+- **Class** - **Action** means it is costing something now, **Warning** means it probably wants
+  fixing but a person has to judge it, **Info** implies no action at all
+- **Confidence** - how far that check can be trusted on its own evidence. Some of them are
+  inherently approximate and say so rather than being dressed up
+
+Grid 4 matters more than it looks. A short report is not the same as a clean database, and that
+grid is how the difference is visible.
+
+## The optional data sampling mode
+
+Metadata can tell you a column is declared `nvarchar(4000)`. Only the data can tell you it has
+never held more than eleven characters.
+
+There is therefore a switch, `@SampleData`, which is **off by default**. With it on, the script
+additionally reads your data to measure the longest value actually stored in each column, which
+columns are `NULL` in every row, and which Unicode columns hold nothing but ASCII.
+
+- It needs `SELECT`, which the permissions above deliberately do not grant
+- It reads with ordinary `SELECT` statements and writes nothing
+- No value is ever reported: only lengths, counts and whether a non-ASCII character exists
+- Grid 1 states in as many words that application data was read, which is what belongs in your
+  change record
+- Each table is read once. Nothing is estimated from a sample, because "never longer than eleven"
+  is a claim about every row
+
+If you would rather it never touched your data, leave it off. The report then says which findings
+were not available instead of guessing at them.
+
+## What this account cannot do
+
+| Cannot | Detail |
+|--------|--------|
+| Read your data | `VIEW DEFINITION` and `VIEW DATABASE STATE` do not grant `SELECT`. It is refused, unless you separately grant it for the sampling mode above |
+| Change anything | No `ALTER`, no `CONTROL`, no `db_owner`, no `db_ddladmin`. Every statement in the script is a `SELECT` |
+| Create anything | The only objects it makes are temporary tables in `tempdb`, which disappear when the connection closes |
+| Reach another database | Azure SQL Database has no cross-database access, and nothing here attempts it |
+| Reach the operating system | There is none to reach |
+| Run the fixes it suggests | The fix scripts are **text in a grid**. Nothing executes them, and no version of this script ever will |
+
+## What it costs to run
+
+Measured on a 400 MB database of 60 tables: **under a tenth of a second** in the default mode, and
+**about a fifth of a second** with data sampling on.
+
+Two things scale with your database rather than with the number of checks, and both are bounded:
+
+- **Index measurement.** The one genuinely expensive call reads the structure of each index. It is
+  run in its cheapest mode, only for the largest `@MaxIndexesForPhysical` indexes, and never for
+  small tables. Anything left out is listed in grid 4 rather than quietly dropped
+- **Data sampling**, when enabled, reads each table once. Tables over `@MaxRowsToSample` are
+  skipped and said to be skipped
+
+It takes `SET LOCK_TIMEOUT 5000`, so it cannot sit blocking a release, and every check is wrapped
+so that one refused permission costs that check rather than the run. It is safe to run on a
+production database during working hours, and we normally do.
+
+**Being straight about the limits of our testing:** the largest database this has been timed on is
+400 MB. On a database of hundreds of gigabytes the two items above will dominate, and we would
+agree the bounds with you before the first run rather than discovering them on your system.
+
+## Things the report will tell you about itself
+
+A review that overstates its evidence is worth less than one that does not, so three limits are
+stated in the findings themselves rather than buried here.
+
+**Index usage counters are reset when the database comes online**, and on Azure SQL Database that
+includes a failover and a change of service tier, neither of which anybody necessarily noticed. So
+"this index is never read" really means "not read in the N days since the counters were reset", and
+the report says what N is. Below a week it declines to make the claim at all, because telling you
+to drop the index your month-end report depends on is the most expensive mistake this script could
+make.
+
+**Missing index suggestions are suggestions.** SQL Server records what would have helped one query
+shape. It does not know what indexes already exist, never counts the cost of maintaining what it
+asks for, and makes no attempt to combine its own suggestions. They are reported as information at
+low confidence, and acting on them unread is how a table ends up with nineteen indexes.
+
+**The code checks read text.** A `SELECT *` inside a comment reads the same as a real one, and a
+comment saying "no `SET NOCOUNT ON` here" contains the words and silences that check. Those checks
+are marked accordingly. Where a finding could be read from the catalog instead of from text, it is.
+
+## On GUID keys specifically
+
+This is contested ground, so the report does not take a side. It reports what was measured on
+**your** database: the width of the key, how many indexes inherit it, the fill factor, the actual
+fragmentation, and the actual number of pages allocated. Then it separates three things that are
+usually run together.
+
+**The width** is arithmetic and nobody disputes it. A `uniqueidentifier` is 16 bytes against 4 for
+an `int`, and the clustering key is stored in every row of every nonclustered index on the table.
+
+**The splitting** is a measurement, not an assumption. Random values arrive in no order, so an
+insert lands in the middle of the index, and if that page is full the page splits. Whether that is
+happening on a given table is in the numbers, and a quiet table somebody has worried about for
+years looks quite different from one that is genuinely churning.
+
+**What to do** is where the usual advice goes wrong. The lever is the fill factor, not the data
+type: free space in a page absorbs an insert into the middle without a split, and a fill factor
+matched to the insert rate between maintenance windows can run a long time with very few splits.
+Two things follow. `REORGANIZE` strips out exactly the free space that was preventing the splits,
+so on an index like this it makes matters worse rather than better. And the familiar 5% and 30%
+fragmentation thresholds are the wrong trigger here, because such an index sits at low
+fragmentation and then goes over a cliff.
+
+This follows Jeff Moden's work on the subject rather than the conventional advice. It is worth
+knowing that the sources disagree with each other, and we would rather you saw that than took our
+word for it:
+
+- Moden's argument, including his objection that most published GUID tests populate their test
+  tables in a way that never reproduces the problem:
+  <https://www.sqlservercentral.com/forums/topic/guids-as-clustered-index/page/4>
+- His "Black Arts" index maintenance talk, which is where the fill factor case is made:
+  <https://glass.sqlugs.com/2021/04/05/april-8-2021-jeff-moden/>
+- The conventional position, for contrast:
+  <https://www.mssqltips.com/sqlservertip/6595/sql-server-guid-column-and-index-fragmentation/>
+
+For what it is worth, our own fixture reproduces the effect only when rows are inserted in small
+batches into a table that already has data. A single bulk insert of thirty thousand random GUIDs
+gets sorted on the way in, fills pages in order, and barely splits at all, which is precisely the
+flaw Moden objects to.
+
+## If something is refused
+
+| Refused | What the report loses |
+|---------|----------------------|
+| `VIEW DEFINITION` | Most of it. Indexes, columns, constraints and code all become invisible. At that point the review is not worth buying, and we would say so rather than deliver a thin report |
+| `VIEW DATABASE STATE` | Everything that depends on measurement: index usage, page splits, fragmentation, statistics freshness, Query Store. The design findings survive |
+| `SELECT` (sampling mode) | Only the three findings that prove a column is the wrong size. Everything else is unaffected, and this is the default position anyway |
+
+## Summary for a change record
+
+> A read-only review of one Azure SQL database, run as a single T-SQL script from a machine we
+> control, over the normal SQL Server port. One contained database user granted exactly
+> `VIEW DATABASE STATE` and `VIEW DEFINITION`, in no role. The account cannot read application
+> data, cannot change any object or setting, and creates nothing outside temporary tables in
+> `tempdb`. The script takes a lock timeout so it cannot block, bounds its one expensive call, and
+> completes in seconds. Nothing it recommends is executed: the suggested fixes are returned as text
+> for your own staff to review. An optional mode reads column lengths and null counts from the data
+> to prove where a column is over-provisioned; it requires `SELECT`, is off unless explicitly
+> requested, and reports no data values.
+
+---
+
+*Molehill Data Services Ltd. Registered in England and Wales, company no. 17219913.*
