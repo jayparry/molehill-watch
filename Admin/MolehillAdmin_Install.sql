@@ -146,6 +146,10 @@ CREATE TABLE dbo.Service (
                          CHECK (DefaultBillingMode IN ('AgreementCycle', 'DayRate', 'Hourly', 'FixedPrice', 'PerInstance')),
     UnitNoun             nvarchar(50)  NULL,            -- 'SQL Server instance'; NULL = not sold by the unit
     RefPrefix            varchar(10)   NULL,            -- 'CON' -> CON-0001. NULL = the house default
+    TicketPrefix         varchar(10)   NULL,            -- 2.10.0: a ticket on this service's work is
+                                                        -- referenced with this. Monitoring issues its
+                                                        -- agreements as MWA- and its tickets as MW-,
+                                                        -- so one prefix per service is not enough.
     -- whether finishing this work earns credit against a support agreement the client then signs.
     -- This is the flag that replaces the sniff; see fn_HealthCheckCredit.
     EarnsAgreementCredit bit           NOT NULL CONSTRAINT DF_Service_Credit DEFAULT 0,
@@ -329,7 +333,11 @@ CREATE TABLE dbo.PriceChange (
 IF OBJECT_ID(N'dbo.Ticket') IS NULL
 CREATE TABLE dbo.Ticket (
     TicketId           int IDENTITY(1,1) CONSTRAINT PK_Ticket PRIMARY KEY,
-    TicketRef          AS ('MW-' + RIGHT('00000' + CONVERT(varchar(10), TicketId), 5)) PERSISTED,
+    -- 2.10.0: was a PERSISTED computed column reading ('MW-' + ...). It is a real column now,
+    -- because the prefix belongs to the service and a computed column can only see its own row;
+    -- the service is two joins away. usp_Ticket_Open fills it in, the way usp_Agreement_Create
+    -- always has for AgreementRef. Existing references were carried across unchanged.
+    TicketRef          varchar(30)   NOT NULL,
     AgreementId        int           NOT NULL CONSTRAINT FK_Ticket_Agreement REFERENCES dbo.Agreement (AgreementId),
     InstanceId         int           NULL CONSTRAINT FK_Ticket_Instance REFERENCES dbo.Instance (InstanceId),
     ContactId          int           NULL CONSTRAINT FK_Ticket_Contact REFERENCES dbo.Contact (ContactId),
@@ -1105,6 +1113,14 @@ BEGIN
 END
 GO
 
+/*--- 2.10.0: dbo.Service gains the ticket prefix BEFORE the seed below, which sets it.
+      On an upgrade the seed runs while the table already exists without the column, so adding
+      it later in the file is too late: the seed fails with "Invalid column name". Caught by
+      running the upgrade against a restored copy of live rather than only installing fresh. ---*/
+IF COL_LENGTH(N'dbo.Service', N'TicketPrefix') IS NULL
+    ALTER TABLE dbo.Service ADD TicketPrefix varchar(10) NULL;
+GO
+
 /*-----------------------------------------------------------------------------
   2.9.0: every piece of work names the service it is, and every quote names
   the service being quoted for.
@@ -1124,19 +1140,22 @@ GO
 
 -- The three things sold today. WHERE NOT EXISTS on the code, so re-running changes nothing and
 -- anything edited by hand afterwards is left alone: this is a catalogue, not a fixed list.
-INSERT dbo.Service (ServiceCode, Name, DefaultBillingMode, UnitNoun, RefPrefix, EarnsAgreementCredit, SortOrder)
-SELECT v.ServiceCode, v.Name, v.DefaultBillingMode, v.UnitNoun, v.RefPrefix, v.EarnsAgreementCredit, v.SortOrder
+INSERT dbo.Service (ServiceCode, Name, DefaultBillingMode, UnitNoun, RefPrefix, TicketPrefix, EarnsAgreementCredit, SortOrder)
+SELECT v.ServiceCode, v.Name, v.DefaultBillingMode, v.UnitNoun, v.RefPrefix, v.TicketPrefix, v.EarnsAgreementCredit, v.SortOrder
 FROM (VALUES
     -- the monitoring agreement. Its fees are per instance per month, but they come from the price
     -- list and the coverage rows, not from a unit count on the engagement, so it has no UnitNoun.
-    ('MOLEHILL_WATCH', N'Molehill Watch SQL Server support', 'AgreementCycle', NULL, NULL, CONVERT(bit, 0), 10),
+    -- 2.10.0: MWA- and MW- were literals in the schema until now. They are data.
+    ('MOLEHILL_WATCH', N'Molehill Watch SQL Server support', 'AgreementCycle', NULL, 'MWA', 'MW', CONVERT(bit, 0), 10),
     -- the only thing that earns credit against an agreement, which was previously worked out by
     -- looking at the engagement's type and billing mode
     ('HEALTH_CHECK',   N'SQL Server health check',           'PerInstance',    N'SQL Server instance',
+        ISNULL(NULLIF((SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'), N''), 'CON'),
         ISNULL(NULLIF((SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'), N''), 'CON'), CONVERT(bit, 1), 20),
     ('PROJECT',        N'Project work',                      'DayRate',        NULL,
+        ISNULL(NULLIF((SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'), N''), 'CON'),
         ISNULL(NULLIF((SELECT Value FROM dbo.Setting WHERE Name = 'ConsultancyRefPrefix'), N''), 'CON'), CONVERT(bit, 0), 30)
-    ) v (ServiceCode, Name, DefaultBillingMode, UnitNoun, RefPrefix, EarnsAgreementCredit, SortOrder)
+    ) v (ServiceCode, Name, DefaultBillingMode, UnitNoun, RefPrefix, TicketPrefix, EarnsAgreementCredit, SortOrder)
 WHERE NOT EXISTS (SELECT 1 FROM dbo.Service s WHERE s.ServiceCode = v.ServiceCode);
 GO
 
@@ -1215,6 +1234,61 @@ BEGIN
     IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.Quote') AND name = N'ServiceId' AND is_nullable = 1)
        AND NOT EXISTS (SELECT 1 FROM dbo.Quote WHERE ServiceId IS NULL)
         ALTER TABLE dbo.Quote ALTER COLUMN ServiceId int NOT NULL;
+END
+GO
+
+/*--- 2.10.0: the product's own name stops being part of the schema. ----------------------------
+
+      2.9.0 made what we sell a row in dbo.Service, so a fourth service is an INSERT. Two things
+      still said "Molehill Watch" in the structure rather than in the data: the reference prefixes
+      MWA- and MW-, which were string literals.
+
+      NOTHING ALREADY ISSUED CHANGES. MW-00001 is in somebody's inbox and MWA-0001 is printed on a
+      signed agreement, so the migration carries every existing value across byte for byte and
+      only changes how the NEXT one is made.                                                 ---*/
+
+/*--- The prefixes monitoring has always used, written down where a fourth service can have its
+      own. Only filled where empty, so a prefix somebody has deliberately set is never stomped. ---*/
+UPDATE dbo.Service SET RefPrefix    = 'MWA' WHERE ServiceCode = 'MOLEHILL_WATCH' AND ISNULL(RefPrefix, '') = '';
+UPDATE dbo.Service SET TicketPrefix = 'MW'  WHERE ServiceCode = 'MOLEHILL_WATCH' AND ISNULL(TicketPrefix, '') = '';
+UPDATE dbo.Service SET TicketPrefix = RefPrefix
+WHERE ISNULL(TicketPrefix, '') = '' AND ISNULL(RefPrefix, '') <> '';
+GO
+
+/*--- Ticket.TicketRef: a PERSISTED computed column reading ('MW-' + ...) becomes a real column.
+
+      It has to stop being computed. A computed column can only see its own row, and the service
+      is two joins away (Ticket -> Engagement -> Service), so there is no expression that could
+      produce the right prefix.
+
+      The order below is the whole point. The values are copied out of the computed column BEFORE
+      it is dropped, so every existing reference survives exactly as it was. EXEC is needed around
+      the statements that read the new column: a column added in this batch is not visible to the
+      rest of it, which is the same deferred-resolution rule that makes a procedure compile against
+      a table that does not exist yet.                                                       ---*/
+IF EXISTS (SELECT 1 FROM sys.computed_columns
+           WHERE object_id = OBJECT_ID(N'dbo.Ticket') AND name = N'TicketRef')
+BEGIN
+    PRINT N'  Ticket.TicketRef: computed column -> real column, keeping every existing reference.';
+
+    ALTER TABLE dbo.Ticket ADD TicketRefKeep varchar(30) NULL;
+    EXEC(N'UPDATE dbo.Ticket SET TicketRefKeep = TicketRef;');
+
+    DECLARE @carried int = 0, @lost int = 0;
+    EXEC sp_executesql N'SELECT @c = COUNT(*), @l = SUM(CASE WHEN TicketRefKeep IS NULL THEN 1 ELSE 0 END) FROM dbo.Ticket;',
+                       N'@c int OUTPUT, @l int OUTPUT', @c = @carried OUTPUT, @l = @lost OUTPUT;
+    IF ISNULL(@lost, 0) > 0
+    BEGIN
+        ALTER TABLE dbo.Ticket DROP COLUMN TicketRefKeep;
+        RAISERROR(N'Could not carry %d ticket reference(s) across. Nothing was changed.', 16, 1, @lost);
+    END
+    ELSE
+    BEGIN
+        ALTER TABLE dbo.Ticket DROP COLUMN TicketRef;
+        EXEC sp_rename N'dbo.Ticket.TicketRefKeep', N'TicketRef', 'COLUMN';
+        EXEC(N'ALTER TABLE dbo.Ticket ALTER COLUMN TicketRef varchar(30) NOT NULL;');
+        PRINT N'  ' + CAST(ISNULL(@carried, 0) AS nvarchar(10)) + N' ticket reference(s) carried across unchanged.';
+    END
 END
 GO
 
@@ -2118,9 +2192,14 @@ BEGIN
 
     BEGIN TRAN;
     -- the agreement is a monitoring engagement; both share one reference
+    -- 2.10.0: the name came from a literal here. dbo.Service already holds it, and for monitoring
+    -- the two are the same string, so this changes nothing today and is right for a second
+    -- recurring service tomorrow.
+    DECLARE @MwName nvarchar(200) = ISNULL((SELECT sv.Name FROM dbo.Service sv WHERE sv.ServiceCode = 'MOLEHILL_WATCH'),
+                                           N'Molehill Watch SQL Server support');
     DECLARE @TempRef varchar(30) = ISNULL(@AgreementRef, 'TMP-' + LEFT(CONVERT(varchar(36), NEWID()), 20));
     INSERT dbo.Engagement (EngagementRef, ClientId, EngagementType, Name, BillingMode, Status, StartDate, ServiceId)
-    VALUES (@TempRef, @ClientId, 'Monitoring', N'Molehill Watch SQL Server support', 'AgreementCycle', 'Active', @StartDate,
+    VALUES (@TempRef, @ClientId, 'Monitoring', @MwName, 'AgreementCycle', 'Active', @StartDate,
             (SELECT ServiceId FROM dbo.Service WHERE ServiceCode = 'MOLEHILL_WATCH'));
     DECLARE @EngagementId int = SCOPE_IDENTITY();
 
@@ -2131,7 +2210,11 @@ BEGIN
     DECLARE @AgreementId int = SCOPE_IDENTITY();
     IF @AgreementRef IS NULL
     BEGIN
-        DECLARE @NewRef varchar(30) = 'MWA-' + RIGHT('0000' + CONVERT(varchar(10), @AgreementId), 4);
+        -- 2.10.0: 'MWA' was a literal here. It is dbo.Service.RefPrefix now, so a second
+        -- recurring service issues its own series instead of borrowing monitoring's.
+        DECLARE @AgrPrefix varchar(10) = ISNULL(NULLIF((SELECT sv.RefPrefix FROM dbo.Service sv
+                                                        WHERE sv.ServiceCode = 'MOLEHILL_WATCH'), ''), 'MWA');
+        DECLARE @NewRef varchar(30) = @AgrPrefix + '-' + RIGHT('0000' + CONVERT(varchar(10), @AgreementId), 4);
         UPDATE dbo.Agreement SET AgreementRef = @NewRef WHERE AgreementId = @AgreementId;
         UPDATE dbo.Engagement SET EngagementRef = @NewRef WHERE EngagementId = @EngagementId;
     END
@@ -3031,12 +3114,27 @@ BEGIN
     IF @RateType <> 'ByTimeOfWork' AND NOT EXISTS (SELECT 1 FROM dbo.RateBand WHERE Band = @RateType)
     BEGIN RAISERROR(N'@RateType must be ByTimeOfWork or one of the bands in dbo.RateBand.', 16, 1); RETURN; END
 
-    INSERT dbo.Ticket (ClientId, EngagementId, InstanceId, ContactId, Severity, WorkType, Title, Description, Channel, RaisedAt, ResponseDueAt, Status, RateType)
-    VALUES (@ClientId, @TicketEngagementId, @InstanceId, @ContactId, @Severity, @WorkType, @Title, @Description, @Channel, @RaisedAt,
+    -- 2.10.0: TicketRef used to be computed from the literal 'MW-'. It is a real column now and
+    -- its prefix belongs to the service this ticket's work is sold under, so a ticket on a health
+    -- check reads CON-00007 rather than claiming to be Molehill Watch. The reference needs the
+    -- TicketId, which does not exist until the row does, so the row goes in with a placeholder
+    -- and is named immediately afterwards - the same two-step usp_Agreement_Create has always used.
+    DECLARE @TicketPrefix varchar(10) =
+        ISNULL(NULLIF((SELECT ISNULL(NULLIF(sv.TicketPrefix, ''), sv.RefPrefix)
+                       FROM dbo.Engagement e
+                       JOIN dbo.Service sv ON sv.ServiceId = e.ServiceId
+                       WHERE e.EngagementId = @TicketEngagementId), ''), 'MW');
+
+    INSERT dbo.Ticket (TicketRef, ClientId, EngagementId, InstanceId, ContactId, Severity, WorkType, Title, Description, Channel, RaisedAt, ResponseDueAt, Status, RateType)
+    VALUES ('TMP-' + LEFT(CONVERT(varchar(36), NEWID()), 20),
+            @ClientId, @TicketEngagementId, @InstanceId, @ContactId, @Severity, @WorkType, @Title, @Description, @Channel, @RaisedAt,
             dbo.fn_ResponseDue(@RaisedAt, @Severity), 'Open', @RateType);
     IF dbo.fn_IsOutOfHoursRate(@RateType) = 1 PRINT N'Time on this ticket is charged at the out-of-hours rate.';
     ELSE IF @RateType = 'ByTimeOfWork' PRINT N'Time on this ticket is charged by when the work is done (out of hours outside Mon-Fri 09:00-17:30).';
     DECLARE @TicketId int = SCOPE_IDENTITY();
+    UPDATE dbo.Ticket
+    SET TicketRef = @TicketPrefix + '-' + RIGHT('00000' + CONVERT(varchar(10), @TicketId), 5)
+    WHERE TicketId = @TicketId;
 
     IF dbo.fn_IsBusinessHours(@RaisedAt) = 0 AND @Severity = 'Critical'
         PRINT N'Raised outside business hours: treated as top priority at the start of the next business day (no guaranteed out-of-hours response).';
@@ -4444,7 +4542,12 @@ BEGIN
 
         INSERT dbo.InvoiceLine (InvoiceId, LineType, BillingCycleId, InstanceId, Description, Quantity, UnitPrice, Amount)
         SELECT @InvoiceId, 'MonthlyFee', @CycleId, f.InstanceId,
-               N'Molehill Watch SQL Server support, ' + CONVERT(nvarchar(11), @cs, 106) + N' - ' + CONVERT(nvarchar(11), @ce, 106) + N': '
+               -- 2.10.0: was the literal 'Molehill Watch SQL Server support'. Taken from the
+               -- engagement's own service now, which for a monitoring agreement is that exact
+               -- string, so every invoice this has ever produced is reproduced byte for byte.
+               ISNULL((SELECT sv.Name FROM dbo.Engagement e JOIN dbo.Service sv ON sv.ServiceId = e.ServiceId
+                       WHERE e.EngagementId = @EngId), N'Molehill Watch SQL Server support')
+               + N', ' + CONVERT(nvarchar(11), @cs, 106) + N' - ' + CONVERT(nvarchar(11), @ce, 106) + N': '
                + f.InstanceName + N' (' + f.PricingBasis + CASE WHEN f.Environment = 'NonProduction' THEN ', non-production' ELSE '' END + N')',
                1, f.MonthlyFee, f.MonthlyFee
         FROM dbo.fn_AgreementFees(@AgreementId, @cs) f
@@ -5752,7 +5855,7 @@ GO
 -- (Installer.ScriptVersion), so bump the literal with every schema change and leave the line's
 -- shape alone. The message below reads the number back rather than repeating it: a second copy
 -- drifts, and this one still said 2.8.0 on the day 2.9.0 went to live.
-INSERT dbo.InstallHistory (Version) VALUES ('2.9.0');
+INSERT dbo.InstallHistory (Version) VALUES ('2.10.0');
 DECLARE @Installed varchar(20);
 SELECT @Installed = Version FROM dbo.InstallHistory WHERE InstallId = SCOPE_IDENTITY();
 PRINT N'Molehill Admin ' + @Installed + N' installed.';
