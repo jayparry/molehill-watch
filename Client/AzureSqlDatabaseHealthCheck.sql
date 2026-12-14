@@ -184,7 +184,7 @@ INSERT #Check (CheckCode, Category, Title, BaseWeight, Class, Confidence) VALUES
  ('COD-001', 'Code',      N'SELECT * in a view or procedure',               5.0, 'Warning', 'Medium'),
  ('COD-002', 'Code',      N'Procedure without SET NOCOUNT ON',              3.0, 'Info',    'Medium'),
  ('COD-003', 'Code',      N'Scalar function SQL Server cannot inline',      8.0, 'Warning', 'High'),
- ('COD-011', 'Code',      N'Scalar function, but one that can be inlined',   2.0, 'Info',    'High'),
+ ('COD-011', 'Code',      N'Scalar functions that can be inlined',          2.0, 'Info',    'High'),
  ('COD-004', 'Code',      N'Multi-statement table-valued function',         7.0, 'Warning', 'High'),
  ('COD-005', 'Code',      N'Cursor in a module',                            5.0, 'Warning', 'Medium'),
  ('COD-006', 'Code',      N'NOLOCK or READ UNCOMMITTED',                    7.0, 'Warning', 'Medium'),
@@ -2355,34 +2355,61 @@ BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-002', ERROR_MESSAGE());
 END CATCH
 
--- COD-003  Scalar functions. The ones SQL Server cannot inline are the expensive ones: they run
--- once per row, outside the plan, and nothing in the plan shows their cost.
+-- COD-003  Scalar functions SQL Server cannot inline. These are the expensive ones: they run once
+-- per row, outside the plan, and nothing in the plan shows their cost. One finding each, because
+-- each one is a separate piece of work to deal with.
 BEGIN TRY
     INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
-    SELECT CASE WHEN i.is_inlineable = 1 THEN 'COD-011' ELSE 'COD-003' END, m.FullName, NULL,
-           N'This is a scalar function' +
-           CASE WHEN i.object_id IS NULL THEN N'.'
-                WHEN i.is_inlineable = 1 THEN N', and SQL Server reports that it can be inlined.'
-                ELSE N', and SQL Server reports that it CANNOT be inlined.' END,
-           N'Inlineable: ' + CASE WHEN i.object_id IS NULL THEN N'not known on this version'
-                                  WHEN i.is_inlineable = 1 THEN N'yes' ELSE N'no' END +
+    SELECT 'COD-003', m.FullName, NULL,
+           N'This is a scalar function, and ' +
+           CASE WHEN i.object_id IS NULL
+                THEN N'this version of SQL Server does not report whether it can be inlined.'
+                ELSE N'SQL Server reports that it CANNOT be inlined.' END,
+           N'Inlineable: ' + CASE WHEN i.object_id IS NULL THEN N'not known on this version' ELSE N'no' END +
            N'. Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
-           CASE WHEN i.is_inlineable = 1
-                THEN N'Nothing to do while the database stays at compatibility level 150 or higher, ' +
-                     N'which is what allows the inlining. Worth knowing that dropping the ' +
-                     N'compatibility level would turn this back into a row-by-row call.'
-                ELSE N'A scalar function that cannot be inlined is called once per row, runs outside ' +
-                     N'the query plan, forces the whole query to run on a single thread, and shows ' +
-                     N'no cost in the plan at all - so a query that is slow for this reason looks ' +
-                     N'inexplicable. Rewriting it as an inline table-valued function used with ' +
-                     N'CROSS APPLY is the usual fix and is often dramatic. sys.dm_exec_function_stats ' +
-                     N'will show how often it is actually being called.' END
+           N'A scalar function that cannot be inlined is called once per row, runs outside the ' +
+           N'query plan, forces the whole query to run on a single thread, and shows no cost in the ' +
+           N'plan at all - so a query that is slow for this reason looks inexplicable. Rewriting it ' +
+           N'as an inline table-valued function used with CROSS APPLY is the usual fix and is often ' +
+           N'dramatic. sys.dm_exec_function_stats will show how often it is actually being called, ' +
+           N'which is the figure that decides whether it is worth the work.'
     FROM #Mod m
     LEFT JOIN #Inline i ON i.object_id = m.object_id
-    WHERE m.Kind = 'FN';
+    WHERE m.Kind = 'FN'
+      AND ISNULL(i.is_inlineable, 0) = 0;
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-003', ERROR_MESSAGE());
+END CATCH
+
+-- COD-011  The harmless kind, counted ONCE for the database rather than listed one per function.
+-- There is no action attached to any of them, and a row each would be most of the findings grid
+-- saying "this is fine" - which pushes the things that are not fine off the top of the page.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-011', N'(whole database)', NULL,
+           N'There are ' + CAST(h.N AS nvarchar(10)) + N' scalar functions that SQL Server reports ' +
+           N'it can inline, so they cost nothing like a scalar function normally does.',
+           N'Count: ' + CAST(h.N AS nvarchar(10)) + N'. Examples: ' + h.Examples +
+           CASE WHEN h.N > 8 THEN N', and ' + CAST(h.N - 8 AS nvarchar(10)) + N' more' ELSE N'' END + N'.',
+           N'Nothing to do, and the reason to mention it at all is that it depends on a setting. ' +
+           N'Inlining needs compatibility level 150 or higher; drop the database below that and all ' +
+           N'of these turn back into row-by-row calls overnight, which is a performance cliff with ' +
+           N'no obvious cause. Worth knowing before anybody changes the compatibility level.'
+    FROM (
+        SELECT N = (SELECT COUNT(*) FROM #Mod m2
+                    JOIN #Inline i2 ON i2.object_id = m2.object_id
+                    WHERE m2.Kind = 'FN' AND i2.is_inlineable = 1),
+               Examples = (SELECT STRING_AGG(CAST(x.ObjectName AS nvarchar(max)), N', ') WITHIN GROUP (ORDER BY x.ObjectName)
+                           FROM (SELECT TOP (8) m3.ObjectName
+                                 FROM #Mod m3 JOIN #Inline i3 ON i3.object_id = m3.object_id
+                                 WHERE m3.Kind = 'FN' AND i3.is_inlineable = 1
+                                 ORDER BY m3.ObjectName) x)
+    ) h
+    WHERE h.N > 0;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-011', ERROR_MESSAGE());
 END CATCH
 
 -- COD-004  Multi-statement table-valued functions.
