@@ -1,0 +1,151 @@
+#Requires -Version 5.1
+
+<#
+.SYNOPSIS
+    Tests Client\AzureSqlDatabaseHealthCheck.sql against a database built to be wrong on purpose.
+
+.DESCRIPTION
+    Molehill Data Services | Test-HealthCheck
+
+    "I ran it and it found some things" is not a test. Build-HealthCheckFixture.sql builds a
+    database containing one known instance of every fault the health check looks for, and this
+    asserts, by check code, that every one of them was found.
+
+    Three things are checked, and all three have to pass:
+
+      1  every check the fixture was built to trigger actually fired. A check that silently
+         stops firing - because a catalog view changed, or an edit broke a predicate - is
+         caught here rather than in front of a client
+      2  nothing at all was reported against dbo.Control and dbo.ControlChild, which are built
+         correctly. A health check that cries wolf is worse than none
+      3  no check failed to run. A thin report must never be mistaken for a clean one
+
+    The health check itself is read-only. This script writes only when -Rebuild is passed, and
+    then only to the fixture database.
+
+.PARAMETER Rebuild
+    Drop and rebuild the fixture database first. Do this after changing the fixture, and after
+    any change to the health check that adds a new check code.
+
+.PARAMETER Full
+    Also print the full findings grid, worst first, rather than the summary by check code.
+
+.EXAMPLE
+    .\Test-HealthCheck.ps1 -Rebuild
+
+.EXAMPLE
+    # against a real, well-built database: the cry-wolf test. Expect very few findings.
+    .\Test-HealthCheck.ps1 -Database MolehillAdmin -NoAssert -Full
+#>
+[CmdletBinding()]
+param(
+    [string] $Server     = 'localhost',
+    [string] $Database   = 'MolehillHealthCheckFixture',
+    [switch] $Rebuild,
+    [switch] $Full,
+    [switch] $NoAssert,
+    [hashtable] $Set     = @{}
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+
+$repo       = Split-Path $PSScriptRoot -Parent
+$healthPath = Join-Path $repo 'Client\AzureSqlDatabaseHealthCheck.sql'
+$fixturePath= Join-Path $PSScriptRoot 'Build-HealthCheckFixture.sql'
+
+if (-not (Test-Path $healthPath)) { throw "Cannot find the health check at $healthPath" }
+
+# Every check the fixture is built to trigger. Grows with each group of checks.
+$expected = @(
+    'STR-001', 'STR-002', 'STR-003', 'STR-004', 'STR-005', 'STR-006', 'STR-007',
+    'STR-008', 'STR-009', 'STR-010', 'STR-011', 'STR-012', 'STR-013', 'STR-014'
+)
+
+if ($Rebuild) {
+    if ($Database -ne 'MolehillHealthCheckFixture') { throw "-Rebuild only ever builds MolehillHealthCheckFixture, not $Database." }
+    Write-Host "Rebuilding $Database ..." -ForegroundColor DarkGray
+    $out = & sqlcmd -S $Server -E -b -i $fixturePath 2>&1
+    if ($LASTEXITCODE -ne 0) { $out | Write-Host; throw 'The fixture would not build.' }
+}
+
+# @RunAnyway is flipped in memory only: the file on disk still refuses to run off Azure.
+$sql = [IO.File]::ReadAllText($healthPath) -replace '(?m)^(DECLARE @RunAnyway bit = )0;', '${1}1;'
+foreach ($k in $Set.Keys) {
+    $pattern = '(?m)^(DECLARE @' + [regex]::Escape($k) + ' (?:bit|bigint|int) = )[^;]+;'
+    if ($sql -notmatch $pattern) { throw "No setting called @$k in the health check." }
+    $sql = $sql -replace $pattern, ('${1}' + $Set[$k] + ';')
+}
+
+$cs = "Server=$Server;Database=$Database;Integrated Security=true;TrustServerCertificate=true;Encrypt=false;Application Name=Molehill health check test"
+$conn = New-Object System.Data.SqlClient.SqlConnection $cs
+$conn.Open()
+$cmd = $conn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = 900
+$ds = New-Object System.Data.DataSet
+$da = New-Object System.Data.SqlClient.SqlDataAdapter $cmd
+$sw = [Diagnostics.Stopwatch]::StartNew()
+try { [void]$da.Fill($ds) } finally { $sw.Stop(); $conn.Close() }
+
+if ($ds.Tables.Count -lt 5) { throw "Expected 5 result sets, got $($ds.Tables.Count). The script did not reach the end." }
+
+$header = $ds.Tables[0]; $findings = $ds.Tables[2]; $notRun = $ds.Tables[3]
+$actual = @($findings | ForEach-Object { $_['Check'] } | Sort-Object -Unique)
+
+Write-Host ''
+Write-Host "=== $Database ===" -ForegroundColor Cyan
+Write-Host ("  score {0} ({1}) - {2} finding(s) across {3} check(s) - {4} not run - {5:N2}s" -f `
+    $header.Rows[0]['Score out of 100'], $header.Rows[0]['Band'], $findings.Rows.Count,
+    $actual.Count, $notRun.Rows.Count, $sw.Elapsed.TotalSeconds)
+Write-Host ''
+
+if ($Full) {
+    $findings | Select-Object @{N='Impact';E={$_['Impact']}}, @{N='Class';E={$_['Class']}},
+        @{N='Check';E={$_['Check']}}, @{N='Object';E={$_['Object']}}, @{N='What';E={$_['What']}} |
+        Format-Table -AutoSize | Out-String -Width 300 | Write-Host
+} else {
+    $findings | Group-Object { $_['Check'] } | Sort-Object Name | ForEach-Object {
+        Write-Host ("    {0}  x{1,-3} {2}" -f $_.Name, $_.Count, (@($_.Group | ForEach-Object { $_['Object'] }) -join ', '))
+    }
+    Write-Host ''
+}
+
+if ($NoAssert) { exit 0 }
+
+$fail = $false
+$missing     = @($expected | Where-Object { $_ -notin $actual })
+$extra       = @($actual   | Where-Object { $_ -notin $expected })
+$falseAlarms = @($findings | Where-Object { $_['Object'] -match '\[Control\]|\[ControlChild\]' })
+
+if ($missing.Count) {
+    $fail = $true
+    Write-Host "  FAIL  built into the fixture but not found:" -ForegroundColor Red
+    $missing | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
+} else {
+    Write-Host "  PASS  all $($expected.Count) expected checks fired" -ForegroundColor Green
+}
+
+if ($extra.Count) {
+    Write-Host "  NOTE  fired but not expected (read these - they may well be real):" -ForegroundColor Yellow
+    $extra | ForEach-Object { Write-Host "          $_" -ForegroundColor Yellow }
+}
+
+if ($falseAlarms.Count) {
+    $fail = $true
+    Write-Host "  FAIL  reported against a correctly built control table:" -ForegroundColor Red
+    $falseAlarms | ForEach-Object { Write-Host ("          {0}  {1}" -f $_['Check'], $_['Object']) -ForegroundColor Red }
+} else {
+    Write-Host "  PASS  nothing reported against dbo.Control or dbo.ControlChild" -ForegroundColor Green
+}
+
+if ($notRun.Rows.Count) {
+    $fail = $true
+    Write-Host "  FAIL  checks that could not run:" -ForegroundColor Red
+    $notRun | ForEach-Object { Write-Host ("          {0}  {1}" -f $_['Check'], $_['Why it could not be checked']) -ForegroundColor Red }
+} else {
+    Write-Host "  PASS  every check ran" -ForegroundColor Green
+}
+
+Write-Host ''
+if ($fail) { Write-Host '  FAILED' -ForegroundColor Red; exit 1 }
+Write-Host '  PASSED' -ForegroundColor Green
+exit 0
