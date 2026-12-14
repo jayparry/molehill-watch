@@ -49,6 +49,9 @@ DECLARE @SampleData bit = 0;        -- 1 reads application data to PROVE a colum
 DECLARE @IncludeInfo bit = 1;       -- 0 hides the merely informational findings
 DECLARE @MinRows bigint = 1000;     -- tables smaller than this are skipped by size-sensitive
                                     -- checks: a duplicate index on 40 rows is not a finding
+DECLARE @MaxRowsToSample bigint = 5000000;  -- only with @SampleData. A table bigger than this is
+                                    -- skipped rather than scanned, and said to be skipped. The
+                                    -- scan is what makes the finding a proof, so it is not sampled.
 DECLARE @MinCounterDays int = 7;    -- "this index is never read" is only worth saying once the
                                     -- usage counters have run long enough to mean something. Below
                                     -- this many days those checks are skipped and say so, rather
@@ -155,7 +158,10 @@ INSERT #Check (CheckCode, Category, Title, BaseWeight, Class, Confidence) VALUES
  ('TYP-011', 'Data types', N'Yes or no value not stored as a bit',          3.0, 'Info',    'Medium'),
  ('TYP-012', 'Data types', N'sql_variant',                                  6.0, 'Warning', 'High'),
  ('TYP-013', 'Data types', N'Column collation differs from the database',   8.0, 'Warning', 'High'),
- ('TYP-014', 'Data types', N'Same column name, two different collations',   8.0, 'Warning', 'High');
+ ('TYP-014', 'Data types', N'Same column name, two different collations',   8.0, 'Warning', 'High'),
+ ('TYP-015', 'Data types', N'Column is far wider than anything stored in it',7.0, 'Warning', 'High'),
+ ('TYP-016', 'Data types', N'Column is NULL in every single row',            6.0, 'Warning', 'High'),
+ ('TYP-017', 'Data types', N'Unicode column holding nothing but ASCII',      4.0, 'Info',    'High');
 
 -- ============================================================= FINDINGS =====
 
@@ -490,6 +496,106 @@ IF @PhysFailed > 0
     INSERT #NotChecked (CheckCode, Reason)
     VALUES ('(physical stats)', CAST(@PhysFailed AS nvarchar(10)) + N' index(es) could not be measured, ' +
             N'usually because they were being rebuilt or were dropped while this ran.');
+
+-- ------------------------------------------------------------ data sample ---
+-- OFF BY DEFAULT, and the only part of this script that reads application data.
+--
+-- Metadata can say a column is declared nvarchar(4000). Only the data can say it has never held
+-- more than eleven characters, and that difference is what turns a vague suggestion into something
+-- worth acting on. It needs SELECT, which Docs\Health-Check-Permissions.md deliberately does not
+-- ask for, so it is opt-in and grid 1 states in as many words that application data was read.
+--
+-- Each table is scanned ONCE: the columns are unpivoted with CROSS APPLY (VALUES ...) so that one
+-- pass measures all of them. Nothing is sampled with TABLESAMPLE, because "never longer than 11"
+-- is a claim about every row, and a sample cannot support it.
+
+CREATE TABLE #Sample (
+    object_id int    NOT NULL,
+    column_id int    NOT NULL,
+    [Rows]    bigint NOT NULL,
+    NonNull   bigint NOT NULL,
+    MaxLen    int    NULL,
+    NonAscii  int    NULL,
+    PRIMARY KEY (object_id, column_id)
+);
+
+DECLARE @SampledTables int = 0, @SampleFailed int = 0, @SampleSkipped int = 0;
+
+IF @SampleData = 1
+BEGIN
+    CREATE TABLE #SampleQueue (Seq int IDENTITY(1,1) PRIMARY KEY, object_id int NOT NULL, FullName nvarchar(520) NOT NULL);
+
+    INSERT #SampleQueue (object_id, FullName)
+    SELECT o.object_id, o.FullName
+    FROM #Obj o
+    WHERE o.[Rows] >= @MinRows AND o.[Rows] <= @MaxRowsToSample AND o.IsHistoryTable = 0;
+
+    SELECT @SampleSkipped = COUNT(*) FROM #Obj o WHERE o.[Rows] > @MaxRowsToSample;
+
+    DECLARE @sq int = 1, @sqMax int = (SELECT ISNULL(MAX(Seq), 0) FROM #SampleQueue);
+    DECLARE @sObj int, @sName nvarchar(520), @sList nvarchar(max), @sSql nvarchar(max);
+
+    WHILE @sq <= @sqMax
+    BEGIN
+        SELECT @sObj = object_id, @sName = FullName FROM #SampleQueue WHERE Seq = @sq;
+
+        SELECT @sList = STRING_AGG(CAST(
+                   N'(' + CAST(c.column_id AS nvarchar(10)) +
+                   N', DATALENGTH(t.' + QUOTENAME(c.ColumnName) + N')' +
+                   -- The binary collation is not optional. A LIKE range follows the COLLATION'S
+                   -- SORT ORDER, not code points, so under an ordinary collation like
+                   -- Latin1_General_CI_AS the range [ -~] does not mean "printable ASCII" at all:
+                   -- an underscore sorts outside it, and every value containing one is reported as
+                   -- non-ASCII. Tested on this fixture, where the check silently found nothing
+                   -- until the collation was forced to binary.
+                   N', ' + CASE WHEN c.TypeName IN (N'nvarchar', N'nchar')
+                                THEN N'CASE WHEN t.' + QUOTENAME(c.ColumnName) +
+                                     N' COLLATE Latin1_General_BIN2 LIKE N''%[^ -~]%'' THEN 1 ELSE 0 END'
+                                ELSE N'0' END + N')' AS nvarchar(max)), N', ')
+        FROM #Col c
+        WHERE c.object_id = @sObj
+          AND c.is_computed = 0
+          AND c.TypeName NOT IN (N'xml', N'geography', N'geometry', N'hierarchyid',
+                                 N'sql_variant', N'text', N'ntext', N'image');
+
+        IF @sList IS NOT NULL
+        BEGIN
+            SET @sSql = N'SELECT @o, v.ColId, COUNT_BIG(*), COUNT(v.Len), MAX(v.Len), MAX(v.NonAscii)' + NCHAR(13) +
+                        N'FROM ' + @sName + N' AS t' + NCHAR(13) +
+                        N'CROSS APPLY (VALUES ' + @sList + N') AS v(ColId, Len, NonAscii)' + NCHAR(13) +
+                        N'GROUP BY v.ColId;';
+            BEGIN TRY
+                INSERT #Sample (object_id, column_id, [Rows], NonNull, MaxLen, NonAscii)
+                EXEC sp_executesql @sSql, N'@o int', @o = @sObj;
+                SET @SampledTables += 1;
+            END TRY
+            BEGIN CATCH
+                SET @SampleFailed += 1;
+            END CATCH
+        END
+        SET @sq += 1;
+    END
+
+    IF @SampleFailed > 0
+        INSERT #NotChecked (CheckCode, Reason)
+        VALUES ('(data sample)', CAST(@SampleFailed AS nvarchar(10)) + N' table(s) could not be read. ' +
+                N'Almost always a missing SELECT permission: the account running this has the metadata ' +
+                N'rights but not the read rights that @SampleData needs.');
+
+    IF @SampleSkipped > 0
+        INSERT #NotChecked (CheckCode, Reason)
+        VALUES ('(data sample)', CAST(@SampleSkipped AS nvarchar(10)) + N' table(s) hold more than ' +
+                FORMAT(@MaxRowsToSample, 'N0') + N' rows and were not scanned. Raise @MaxRowsToSample ' +
+                N'to include them, bearing in mind that each one is a full scan.');
+END
+ELSE
+BEGIN
+    INSERT #NotChecked (CheckCode, Reason)
+    SELECT v.Code, N'Needs @SampleData = 1, which reads application data and is off by default. ' +
+           N'Without it there is no way to tell what a column actually holds, only what it was ' +
+           N'declared to hold.'
+    FROM (VALUES ('TYP-015'), ('TYP-016'), ('TYP-017')) v(Code);
+END
 
 -- ================================================ STRUCTURE AND INTEGRITY ===
 
@@ -1644,6 +1750,104 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-014', ERROR_MESSAGE());
+END CATCH
+
+-- --------------------------------------------- what the data actually says ---
+-- These three only run with @SampleData = 1. Everything above is a reading of the declaration;
+-- these are a reading of the rows, which is the difference between "this might be too wide" and
+-- "this has never held more than eleven characters".
+
+-- TYP-015  Declared far wider than anything in it.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-015', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'Declared ' + c.TypeName + N'(' + CAST(v.DeclChars AS nvarchar(10)) + N'), but the longest ' +
+           N'value in ' + FORMAT(s.[Rows], 'N0') + N' rows is ' + CAST(v.ActualChars AS nvarchar(10)) +
+           N' character(s).',
+           N'Declared: ' + CAST(v.DeclChars AS nvarchar(10)) + N' characters. Longest actually stored: ' +
+           CAST(v.ActualChars AS nvarchar(10)) + N'. Using ' +
+           FORMAT(100.0 * v.ActualChars / NULLIF(v.DeclChars, 0), 'N0') + N'% of the declared width. ' +
+           N'Rows read: ' + FORMAT(s.[Rows], 'N0') + N'.',
+           N'The declared length is not just documentation. SQL Server estimates the memory a sort ' +
+           N'or a hash will need from the declared width, not the actual one, so an over-wide column ' +
+           N'asks for a larger memory grant than the query can use, and on a busy server that is ' +
+           N'other queries waiting. It also matters for an index key, where the declared width ' +
+           N'counts against the key size limit. Narrow it to something that fits the data with room ' +
+           N'to spare, having checked that nothing is about to start storing longer values.'
+    FROM #Sample s
+    JOIN #Col c ON c.object_id = s.object_id AND c.column_id = s.column_id
+    JOIN #Obj o ON o.object_id = s.object_id
+    CROSS APPLY (SELECT DeclChars   = CASE WHEN c.TypeName IN (N'nvarchar', N'nchar') THEN c.max_length / 2 ELSE c.max_length END,
+                        ActualChars = CASE WHEN c.TypeName IN (N'nvarchar', N'nchar') THEN s.MaxLen / 2 ELSE s.MaxLen END) v
+    WHERE c.TypeName IN (N'varchar', N'nvarchar', N'char', N'nchar')
+      AND c.max_length > 0                     -- not (max)
+      AND v.DeclChars >= 20
+      AND s.NonNull > 0
+      AND v.ActualChars * 4 <= v.DeclChars;    -- using a quarter of it or less
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-015', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-016  A column that is NULL in every row. Either nothing has ever written to it, or whatever
+-- did has stopped. Both are worth knowing, and neither is visible in the metadata.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-016', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is NULL in all ' + FORMAT(s.[Rows], 'N0') + N' rows of the table.',
+           N'Type: ' + c.TypeName + N'. Rows read: ' + FORMAT(s.[Rows], 'N0') + N'. Non-null values: 0.',
+           N'Either nothing has ever written to it, or something used to and no longer does. The ' +
+           N'first is a column that can be dropped; the second is usually a feature that was ' +
+           N'switched off, or an integration that broke quietly, and is worth tracing before the ' +
+           N'column is removed. Check any code that reads it first: a column that is always NULL ' +
+           N'still changes the result of a join or a COALESCE.'
+    FROM #Sample s
+    JOIN #Col c ON c.object_id = s.object_id AND c.column_id = s.column_id
+    JOIN #Obj o ON o.object_id = s.object_id
+    WHERE s.[Rows] > 0
+      AND s.NonNull = 0
+      AND c.is_nullable = 1;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-016', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-017  An nvarchar or nchar column in which every value is plain ASCII, so it is paying two
+-- bytes a character for one byte of information.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-017', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'Every value in this Unicode column is plain ASCII, so it is storing two bytes per ' +
+           N'character where one would do.',
+           N'Type: ' + c.TypeName + N'. Rows read: ' + FORMAT(s.[Rows], 'N0') +
+           N'. Non-null values: ' + FORMAT(s.NonNull, 'N0') + N'. Rows containing a non-ASCII ' +
+           N'character: none. Roughly ' + FORMAT(s.MaxLen / 2.0 * s.[Rows] / 1048576.0, 'N1') +
+           N' MB could be saved at the longest observed length.',
+           N'Worth a decision rather than an automatic change. If the column holds something ' +
+           N'machine-generated - a reference, a code, a hash, a postcode - varchar halves it, and ' +
+           N'on Azure storage is billed. If it holds anything a person typed, leave it alone: the ' +
+           N'first customer whose name does not fit is a far worse problem than the storage, and ' +
+           N'"we have never seen one yet" is not evidence that there will not be one.'
+    FROM #Sample s
+    JOIN #Col c ON c.object_id = s.object_id AND c.column_id = s.column_id
+    JOIN #Obj o ON o.object_id = s.object_id
+    WHERE c.TypeName IN (N'nvarchar', N'nchar')
+      AND c.max_length > 0
+      AND s.NonNull > 0
+      AND ISNULL(s.NonAscii, 0) = 0
+      AND s.MaxLen >= 8
+      -- Anything a person typed stays Unicode, and the check does not even raise the question.
+      -- "We have not seen a non-ASCII name yet" is not evidence that there will not be one, and
+      -- the cost of being wrong about a customer's name is far higher than the storage saved.
+      AND c.ColumnName NOT LIKE N'%name%'    AND c.ColumnName NOT LIKE N'%desc%'
+      AND c.ColumnName NOT LIKE N'%address%' AND c.ColumnName NOT LIKE N'%comment%'
+      AND c.ColumnName NOT LIKE N'%note%'    AND c.ColumnName NOT LIKE N'%title%'
+      AND c.ColumnName NOT LIKE N'%text%'    AND c.ColumnName NOT LIKE N'%message%'
+      AND c.ColumnName NOT LIKE N'%town%'    AND c.ColumnName NOT LIKE N'%city%'
+      AND c.ColumnName NOT LIKE N'%country%' AND c.ColumnName NOT LIKE N'%subject%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-017', ERROR_MESSAGE());
 END CATCH
 
 -- ============================================================== SCORING =====

@@ -64,13 +64,24 @@ $expected = @(
     'IDX-008', 'IDX-009', 'IDX-010',
     'KEY-001', 'KEY-002', 'KEY-003', 'KEY-004',
     'TYP-001', 'TYP-002', 'TYP-003', 'TYP-004', 'TYP-005', 'TYP-006', 'TYP-007',
-    'TYP-008', 'TYP-009', 'TYP-010', 'TYP-011', 'TYP-012', 'TYP-013', 'TYP-014'
+    'TYP-008', 'TYP-009', 'TYP-010', 'TYP-011', 'TYP-012', 'TYP-013', 'TYP-014',
+    'TYP-015', 'TYP-016', 'TYP-017'
 )
+
+# The three that only exist with @SampleData on. Asserted twice: that they fire when it is on, and
+# that with it off they appear in the not-checked grid rather than silently vanishing, which is the
+# whole promise of that grid.
+$sampleOnly = @('TYP-015', 'TYP-016', 'TYP-017')
 
 # The fixture is built seconds before it is tested, so its usage counters are hours old at most.
 # IDX-003 and IDX-004 refuse to speak on counters younger than @MinCounterDays, which is right in
 # the field and useless here, so the test lowers the bar. Nothing else about the run is changed.
 if (-not $Set.ContainsKey('MinCounterDays')) { $Set['MinCounterDays'] = 0 }
+
+# The fixture is a test database built by this repo; reading its data proves the checks that need
+# to read data. Against a client database this stays off, which is what the second pass below
+# checks still works.
+if (-not $Set.ContainsKey('SampleData')) { $Set['SampleData'] = 1 }
 
 if ($Rebuild) {
     if ($Database -ne 'MolehillHealthCheckFixture') { throw "-Rebuild only ever builds MolehillHealthCheckFixture, not $Database." }
@@ -153,6 +164,34 @@ if ($notRun.Rows.Count) {
     $notRun | ForEach-Object { Write-Host ("          {0}  {1}" -f $_['Check'], $_['Why it could not be checked']) -ForegroundColor Red }
 } else {
     Write-Host "  PASS  every check ran" -ForegroundColor Green
+}
+
+# ---------------------------------------------------------------------------------------------
+# Second pass: metadata only, as it runs against a client database. The three sampling checks must
+# now appear in the not-checked grid, explaining themselves, rather than quietly producing nothing.
+# A check that vanishes without a word is indistinguishable from a database with no problems.
+# ---------------------------------------------------------------------------------------------
+$sqlMeta = [IO.File]::ReadAllText($healthPath) -replace '(?m)^(DECLARE @RunAnyway bit = )0;', '${1}1;'
+$sqlMeta = $sqlMeta -replace '(?m)^(DECLARE @MinCounterDays int = )[^;]+;', '${1}0;'
+$conn2 = New-Object System.Data.SqlClient.SqlConnection $cs
+$conn2.Open()
+$cmd2 = $conn2.CreateCommand(); $cmd2.CommandText = $sqlMeta; $cmd2.CommandTimeout = 900
+$ds2 = New-Object System.Data.DataSet
+try { [void](New-Object System.Data.SqlClient.SqlDataAdapter $cmd2).Fill($ds2) } finally { $conn2.Close() }
+
+$metaFindings = @($ds2.Tables[2] | ForEach-Object { $_['Check'] } | Sort-Object -Unique)
+$metaNotRun   = @($ds2.Tables[3] | ForEach-Object { $_['Check'] } | Sort-Object -Unique)
+$leaked       = @($sampleOnly | Where-Object { $_ -in $metaFindings })
+$unexplained  = @($sampleOnly | Where-Object { $_ -notin $metaNotRun })
+
+if ($leaked.Count) {
+    $fail = $true
+    Write-Host "  FAIL  these read data without being asked to: $($leaked -join ', ')" -ForegroundColor Red
+} elseif ($unexplained.Count) {
+    $fail = $true
+    Write-Host "  FAIL  silently skipped with sampling off, instead of saying so: $($unexplained -join ', ')" -ForegroundColor Red
+} else {
+    Write-Host "  PASS  with sampling off the three data checks stand down and say why" -ForegroundColor Green
 }
 
 Write-Host ''

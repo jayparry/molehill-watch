@@ -54,7 +54,8 @@ CREATE TABLE dbo.Control (
 );
 GO
 INSERT dbo.Control (Name)
-SELECT TOP (2000) LEFT(a.name, 100) FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+SELECT TOP (2000) LEFT(REPLICATE(a.name + N'-', 30), 100)
+FROM sys.all_objects a CROSS JOIN sys.all_objects b;
 GO
 
 -- A correctly built child of it: foreign key present, trusted, and indexed.
@@ -510,11 +511,13 @@ CREATE TABLE dbo.TypeMuseum (
     HugePrecision    decimal(38,4) NULL,
     IsActive         char(1) NOT NULL CONSTRAINT DF_TypeMuseum_IsActive DEFAULT ('Y'),
     HasConsent       int NOT NULL CONSTRAINT DF_TypeMuseum_HasConsent DEFAULT (0),
-    AnythingAtAll    sql_variant NULL
+    AnythingAtAll    sql_variant NULL,
+    ExternalSystemRef nvarchar(50) NULL   -- machine-generated, ASCII only: TYP-017
 );
 GO
-INSERT dbo.TypeMuseum (LegacyNotes, CustomerReference, CustomerName, AddressLine, CustomerCode)
-SELECT TOP (2000) 'note', 'free text', 'a name', 'an address', 'x'
+INSERT dbo.TypeMuseum (LegacyNotes, CustomerReference, CustomerName, AddressLine, CustomerCode, ExternalSystemRef)
+SELECT TOP (2000) 'note', 'free text', 'a name', 'an address', 'x',
+       N'SYS-' + RIGHT(N'0000000000' + CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS nvarchar(10)), 10)
 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
 GO
 
