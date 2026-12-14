@@ -92,6 +92,7 @@ BEGIN
 END
 
 DECLARE @StartedAt datetime2(3) = SYSUTCDATETIME();
+DECLARE @DbCollation nvarchar(128) = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation'));
 
 -- ======================================================= CHECK CATALOGUE ====
 -- Every check is declared here once: its weight, what class of thing it is, and how far it can be
@@ -140,7 +141,21 @@ INSERT #Check (CheckCode, Category, Title, BaseWeight, Class, Confidence) VALUES
  ('KEY-001', 'Keys',      N'Random GUID is the clustering key',             8.0, 'Warning', 'High'),
  ('KEY-002', 'Keys',      N'Sequential GUID is the clustering key',         4.0, 'Info',    'High'),
  ('KEY-003', 'Keys',      N'GUID in a nonclustered index key',              6.0, 'Warning', 'High'),
- ('KEY-004', 'Keys',      N'Table carries several GUID columns',            4.0, 'Info',    'High');
+ ('KEY-004', 'Keys',      N'Table carries several GUID columns',            4.0, 'Info',    'High'),
+ ('TYP-001', 'Data types', N'Deprecated type: text, ntext or image',        9.0, 'Action',  'High'),
+ ('TYP-002', 'Data types', N'Money held in float or real',                  8.0, 'Action',  'Medium'),
+ ('TYP-003', 'Data types', N'money or smallmoney',                          3.0, 'Info',    'High'),
+ ('TYP-004', 'Data types', N'datetime where datetime2 is better',           4.0, 'Info',    'High'),
+ ('TYP-005', 'Data types', N'Unbounded (max) column',                       6.0, 'Warning', 'Medium'),
+ ('TYP-006', 'Data types', N'Unicode storage across the database',          3.0, 'Info',    'Low'),
+ ('TYP-007', 'Data types', N'Fixed-width char padding variable text',       5.0, 'Warning', 'Medium'),
+ ('TYP-008', 'Data types', N'Width looks like a default nobody chose',      5.0, 'Info',    'Low'),
+ ('TYP-009', 'Data types', N'Single-character column that should hold more',7.0, 'Warning', 'Medium'),
+ ('TYP-010', 'Data types', N'More decimal precision than anything needs',   4.0, 'Info',    'High'),
+ ('TYP-011', 'Data types', N'Yes or no value not stored as a bit',          3.0, 'Info',    'Medium'),
+ ('TYP-012', 'Data types', N'sql_variant',                                  6.0, 'Warning', 'High'),
+ ('TYP-013', 'Data types', N'Column collation differs from the database',   8.0, 'Warning', 'High'),
+ ('TYP-014', 'Data types', N'Same column name, two different collations',   8.0, 'Warning', 'High');
 
 -- ============================================================= FINDINGS =====
 
@@ -1262,6 +1277,373 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('KEY-004', ERROR_MESSAGE());
+END CATCH
+
+-- ============================================================ DATA TYPES ====
+-- Everything here is read from the declaration, not from the data. Metadata can prove that a type
+-- is deprecated or that a collation disagrees with its neighbour; it cannot prove that a
+-- varchar(4000) only ever holds eleven characters. That needs @SampleData and SELECT, and the
+-- checks that need it say so rather than guessing.
+
+-- TYP-001  text, ntext and image. Deprecated since 2005, and they cannot be used with most string
+-- functions, cannot be compared, and force code into READTEXT and WRITETEXT or into workarounds.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation, FixScript)
+    SELECT 'TYP-001', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is ' + c.TypeName + N', which Microsoft deprecated in SQL Server 2005 and ' +
+           N'has said will be removed.',
+           N'Type: ' + c.TypeName + N'. Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'Change it to ' +
+           CASE c.TypeName WHEN N'text' THEN N'varchar(max)' WHEN N'ntext' THEN N'nvarchar(max)' ELSE N'varbinary(max)' END +
+           N'. Beyond the deprecation, these types cannot be compared, cannot be used with most ' +
+           N'string functions, and cannot take part in an ORDER BY or GROUP BY, so code that touches ' +
+           N'them is usually working around them. The change is an ALTER COLUMN, but read the code ' +
+           N'that uses it first: anything using READTEXT, WRITETEXT or UPDATETEXT will need rewriting.',
+           N'ALTER TABLE ' + o.FullName + N' ALTER COLUMN ' + QUOTENAME(c.ColumnName) + N' ' +
+           CASE c.TypeName WHEN N'text' THEN N'varchar(max)' WHEN N'ntext' THEN N'nvarchar(max)' ELSE N'varbinary(max)' END +
+           CASE WHEN c.is_nullable = 1 THEN N' NULL;' ELSE N' NOT NULL;' END
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.TypeName IN (N'text', N'ntext', N'image');
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-001', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-002  Money in a binary floating point type. float and real cannot represent most decimal
+-- fractions exactly, so sums drift and two totals of the same rows in a different order disagree.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-002', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'The name of this column suggests it holds money, and it is stored as ' + c.TypeName + N'.',
+           N'Type: ' + c.TypeName + N'. Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'Use decimal with an explicit scale, normally decimal(19,4) or decimal(19,2). float and ' +
+           N'real are binary floating point and cannot hold most decimal fractions exactly, so ' +
+           N'0.1 + 0.2 is not 0.3, sums of the same rows in a different order can disagree, and an ' +
+           N'equality test against a literal fails for no visible reason. For money that shows up as ' +
+           N'a reconciliation that is out by pennies and nobody can explain. Check the name is not ' +
+           N'misleading before acting: a column called Rate holding a physical measurement is fine.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.TypeName IN (N'float', N'real')
+      AND (c.ColumnName LIKE N'%amount%' OR c.ColumnName LIKE N'%amt%'   OR c.ColumnName LIKE N'%price%'
+        OR c.ColumnName LIKE N'%cost%'   OR c.ColumnName LIKE N'%total%' OR c.ColumnName LIKE N'%fee%'
+        OR c.ColumnName LIKE N'%salary%' OR c.ColumnName LIKE N'%balance%' OR c.ColumnName LIKE N'%charge%'
+        OR c.ColumnName LIKE N'%payment%' OR c.ColumnName LIKE N'%invoice%' OR c.ColumnName LIKE N'%discount%'
+        OR c.ColumnName LIKE N'%tax%'    OR c.ColumnName LIKE N'%vat%'    OR c.ColumnName LIKE N'%revenue%'
+        OR c.ColumnName LIKE N'%gross%'  OR c.ColumnName LIKE N'%net%'    OR c.ColumnName LIKE N'%subtotal%');
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-002', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-003  money and smallmoney. Contested, so reported as information and weighted low.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-003', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is ' + c.TypeName + N'.',
+           N'Type: ' + c.TypeName + N'. Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'No action is implied and plenty of good systems use it. The one thing worth knowing is ' +
+           N'that money keeps four decimal places and truncates intermediate results of a division ' +
+           N'to that scale, so dividing and then multiplying back does not always return what you ' +
+           N'started with. Where money is divided - apportioning, unit costs, percentages - ' +
+           N'decimal(19,4) does the same job without that behaviour.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.TypeName IN (N'money', N'smallmoney');
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-003', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-004  datetime. Eight bytes for 3.33 millisecond accuracy, where datetime2(3) is seven for
+-- exact milliseconds, and datetime2(0) is six if seconds are enough.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-004', o.FullName, o.[Rows],
+           N'This table has ' + CAST(d.Cols AS nvarchar(10)) + N' datetime column(s), which take 8 ' +
+           N'bytes each and round to the nearest 3.33 milliseconds.',
+           N'Columns: ' + d.Names + N'. Rows: ' + FORMAT(o.[Rows], 'N0') +
+           N'. Moving them to datetime2(3) would save about ' +
+           FORMAT(d.Cols * 1.0 * o.[Rows] / 1048576.0, 'N1') + N' MB and stop the rounding.',
+           N'datetime2(3) is a byte smaller and holds milliseconds exactly; datetime2(0) is two ' +
+           N'bytes smaller again where seconds are enough. The rounding is the real point rather ' +
+           N'than the byte: a datetime cannot store .997, .998 or .999, so a BETWEEN that ends at ' +
+           N'23:59:59.999 quietly becomes one that ends at the next midnight. Changing the type is ' +
+           N'usually easy; changing code that relies on the old rounding is the work.'
+    FROM #Obj o
+    CROSS APPLY (
+        SELECT Cols = COUNT(*), Names = STRING_AGG(c.ColumnName, N', ') WITHIN GROUP (ORDER BY c.column_id)
+        FROM #Col c WHERE c.object_id = o.object_id AND c.TypeName = N'datetime'
+    ) d
+    WHERE d.Cols > 0 AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-004', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-005  (max) columns. They stop the table being indexable on that column, can push data
+-- off-row, and are frequently a way of avoiding a decision about how long a thing actually is.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-005', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is ' + c.TypeName + N'(max), so it has no declared maximum length.',
+           N'Type: ' + c.TypeName + N'(max). Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'A (max) column cannot be an index key, is stored off-row once the row will not fit, and ' +
+           N'tells the optimiser nothing useful about size, so row estimates get worse. Sometimes it ' +
+           N'is right: free text, documents, serialised payloads. Often it is a decision nobody made. ' +
+           N'Run this script with @SampleData = 1 to find out how long the values actually are.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.TypeName IN (N'varchar', N'nvarchar', N'varbinary')
+      AND c.max_length = -1
+      AND o.[Rows] >= @MinRows
+      -- A column called Notes or Description is exactly what (max) is FOR, and saying so ten times
+      -- on a well-built database buries the one finding that matters: a (max) column called
+      -- CustomerCode or EmailAddress, where somebody avoided deciding how long it should be.
+      AND c.ColumnName NOT LIKE N'%note%'    AND c.ColumnName NOT LIKE N'%desc%'
+      AND c.ColumnName NOT LIKE N'%comment%' AND c.ColumnName NOT LIKE N'%text%'
+      AND c.ColumnName NOT LIKE N'%body%'    AND c.ColumnName NOT LIKE N'%content%'
+      AND c.ColumnName NOT LIKE N'%message%' AND c.ColumnName NOT LIKE N'%summary%'
+      AND c.ColumnName NOT LIKE N'%detail%'  AND c.ColumnName NOT LIKE N'%resolution%'
+      AND c.ColumnName NOT LIKE N'%scope%'   AND c.ColumnName NOT LIKE N'%json%'
+      AND c.ColumnName NOT LIKE N'%xml%'     AND c.ColumnName NOT LIKE N'%html%'
+      AND c.ColumnName NOT LIKE N'%payload%' AND c.ColumnName NOT LIKE N'%blob%'
+      AND c.ColumnName NOT LIKE N'%document%' AND c.ColumnName NOT LIKE N'%value%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-005', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-006  One database-wide note on Unicode, rather than a finding per column, because flagging
+-- every nvarchar in a database would be noise and would almost always be wrong.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-006', N'(whole database)', NULL,
+           N'The database has ' + CAST(n.Cols AS nvarchar(10)) + N' nvarchar or nchar columns across ' +
+           CAST(n.Tabs AS nvarchar(10)) + N' tables, each of which stores two bytes per character.',
+           N'Widest declared: ' + CAST(n.MaxChars AS nvarchar(10)) + N' characters. Estimated ' +
+           N'declared width of those columns across their rows: ' + FORMAT(n.Bytes / 1048576.0, 'N1') + N' MB.',
+           N'This is information, not a recommendation. Unicode is the right default and the cost ' +
+           N'of getting it wrong - storing a name that cannot be spelled - is far worse than the ' +
+           N'storage. It is worth a look only where a column is known to hold machine-generated ' +
+           N'ASCII: a reference, a postcode, a country code, a hash. On Azure, where storage is ' +
+           N'billed, halving a few very large columns can be worth the change on its own.'
+    FROM (
+        SELECT Cols = COUNT(*), Tabs = COUNT(DISTINCT c.object_id),
+               MaxChars = MAX(CASE WHEN c.max_length = -1 THEN 0 ELSE c.max_length / 2 END),
+               Bytes = SUM(CASE WHEN c.max_length = -1 THEN 0 ELSE CAST(c.max_length AS bigint) END * o.[Rows])
+        FROM #Col c JOIN #Obj o ON o.object_id = c.object_id
+        WHERE c.TypeName IN (N'nvarchar', N'nchar')
+    ) n
+    WHERE n.Cols > 0;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-006', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-007  char and nchar wide enough that they are almost certainly padding variable text.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-007', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is ' + c.TypeName + N'(' + CAST(v.Chars AS nvarchar(10)) + N'), which is ' +
+           N'fixed width: every row uses the full ' + CAST(c.max_length AS nvarchar(10)) +
+           N' bytes however short the value is, and shorter values are padded with spaces.',
+           N'Rows: ' + FORMAT(o.[Rows], 'N0') + N'. Full declared width across them: ' +
+           FORMAT(CAST(c.max_length AS bigint) * o.[Rows] / 1048576.0, 'N1') + N' MB.',
+           N'Fixed width is right for something genuinely fixed - a currency code, an ISO country ' +
+           N'code, a check digit - because it avoids the two-byte length overhead of a varchar. At ' +
+           N'this width it is usually a name, a description or a reference, where the padding costs ' +
+           N'storage and the trailing spaces cause comparison surprises. Change it to varchar or ' +
+           N'nvarchar of the same length unless the width is genuinely fixed.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    CROSS APPLY (SELECT Chars = CASE WHEN c.TypeName = N'nchar' THEN c.max_length / 2 ELSE c.max_length END) v
+    WHERE c.TypeName IN (N'char', N'nchar')
+      AND v.Chars >= 20
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-007', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-008  Widths that are the tool's default rather than anyone's decision.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-008', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is ' + c.TypeName + N'(' + CAST(v.Chars AS nvarchar(10)) + N'), which is one ' +
+           N'of the widths that designers and scaffolding tools hand out when nobody has said how ' +
+           N'long the value should be.',
+           N'Type: ' + c.TypeName + N'(' + CAST(v.Chars AS nvarchar(10)) + N'). Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'This is a prompt to check, not a defect: the width may well be right. A declared length ' +
+           N'is the only thing recording how long the value is allowed to be, it is what the ' +
+           N'optimiser uses to estimate memory for sorts and hashes, and an over-wide one asks for ' +
+           N'more memory than the query needs. Run with @SampleData = 1 to see the lengths actually ' +
+           N'in use.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    CROSS APPLY (SELECT Chars = CASE WHEN c.TypeName IN (N'nvarchar', N'nchar') THEN c.max_length / 2 ELSE c.max_length END) v
+    WHERE ((c.TypeName = N'varchar'  AND c.max_length IN (255, 8000))
+        OR (c.TypeName = N'nvarchar' AND c.max_length IN (510, 8000)))
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-008', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-009  A one-character string column whose name says it should hold more.
+--
+-- Worth being precise about why this is only Medium confidence: a column declared varchar with no
+-- length AT ALL becomes varchar(1), and that is indistinguishable in the metadata from somebody
+-- deliberately declaring varchar(1). The name is the only available evidence, so the check leans
+-- on it rather than flagging every single-character column and burying the real ones.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-009', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column holds a single character, and its name suggests it is meant to hold more ' +
+           N'than one.',
+           N'Type: ' + c.TypeName + N'(1). Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'Check the declaration. Writing varchar with no length at all gives varchar(1), which ' +
+           N'looks exactly like this in the catalog, and the result is silent truncation to the ' +
+           N'first character on every insert. If the column genuinely holds one character, the name ' +
+           N'is misleading and worth changing instead.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE ((c.TypeName IN (N'varchar', N'char')  AND c.max_length = 1)
+        OR (c.TypeName IN (N'nvarchar', N'nchar') AND c.max_length = 2))
+      AND (c.ColumnName LIKE N'%name%'    OR c.ColumnName LIKE N'%desc%'    OR c.ColumnName LIKE N'%code%'
+        OR c.ColumnName LIKE N'%address%' OR c.ColumnName LIKE N'%email%'   OR c.ColumnName LIKE N'%text%'
+        OR c.ColumnName LIKE N'%comment%' OR c.ColumnName LIKE N'%note%'    OR c.ColumnName LIKE N'%title%'
+        OR c.ColumnName LIKE N'%ref%'     OR c.ColumnName LIKE N'%number%'  OR c.ColumnName LIKE N'%phone%'
+        OR c.ColumnName LIKE N'%postcode%' OR c.ColumnName LIKE N'%url%'    OR c.ColumnName LIKE N'%message%');
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-009', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-010  Decimal precision beyond anything real.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-010', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is ' + c.TypeName + N'(' + CAST(c.[precision] AS nvarchar(10)) + N',' +
+           CAST(c.scale AS nvarchar(10)) + N'), which is ' + CAST(c.[precision] AS nvarchar(10)) +
+           N' significant digits.',
+           N'Storage: ' + CAST(c.max_length AS nvarchar(10)) + N' bytes per row, against 5 for ' +
+           N'decimal(9,x) and 9 for decimal(19,x). Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'Precision above 28 costs 17 bytes a row rather than 9, and a value needing 29 ' +
+           N'significant digits is rare outside scientific work. Reducing it is a narrowing change, ' +
+           N'so the data has to be checked first, but the saving applies to every row and to every ' +
+           N'index the column appears in.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.TypeName IN (N'decimal', N'numeric')
+      AND c.[precision] >= 29
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-010', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-011  A yes or no value that is not a bit.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-011', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'The name of this column says it holds a yes or no, and it is stored as ' + c.TypeName + N'.',
+           N'Type: ' + c.TypeName + N'. Nullable: ' + CASE WHEN c.is_nullable = 1 THEN N'yes' ELSE N'no' END +
+           N'. Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'A bit costs one byte for up to eight of them in the same row, and it cannot hold a ' +
+           N'third value. A char(1) or an int can, and sooner or later something writes one: a ' +
+           N'''Y'', a ''y'', a '' '' and a 2 all end up in the same column and every query then has ' +
+           N'to know which of them count as true. Check whether a third state is in fact meaningful ' +
+           N'before converting, because sometimes it is, and then the column needs a check ' +
+           N'constraint rather than a new type.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.TypeName NOT IN (N'bit')
+      AND c.is_computed = 0
+      AND (c.ColumnName LIKE N'Is[_]%' OR c.ColumnName LIKE N'Is[A-Z]%'
+        OR c.ColumnName LIKE N'Has[_]%' OR c.ColumnName LIKE N'Has[A-Z]%'
+        OR c.ColumnName LIKE N'%[_]Flag' OR c.ColumnName LIKE N'%Flag')
+      AND o.[Rows] >= @MinRows;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-011', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-012  sql_variant: a column that does not say what it holds.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-012', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is sql_variant, so each row carries its own type and the column as a whole ' +
+           N'does not declare one.',
+           N'Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'sql_variant cannot be used in a computed column, cannot take part in LIKE, behaves ' +
+           N'unpredictably in comparisons because the ordering depends on the type family of each ' +
+           N'value, and defeats any useful cardinality estimate. Where it is holding settings or ' +
+           N'properties of different kinds, the usual answers are one column per type with a check ' +
+           N'constraint, or storing the value as a string with a separate column saying what it is.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.TypeName = N'sql_variant';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-012', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-013  A column collated differently from its own database. Comparing it with a normal column
+-- needs a conversion, and a conversion on the column side of a predicate stops an index seek dead.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-013', o.FullName + N'.' + QUOTENAME(c.ColumnName), o.[Rows],
+           N'This column is collated ' + c.collation_name + N', where the database is ' + @DbCollation + N'.',
+           N'Column collation: ' + c.collation_name + N'. Database collation: ' + @DbCollation +
+           N'. Rows: ' + FORMAT(o.[Rows], 'N0') + N'.',
+           N'Joining or comparing this column with one in the database collation raises a collation ' +
+           N'conflict, and the usual fix - a COLLATE clause in the predicate - is a function applied ' +
+           N'to the column, which makes the predicate unsargable and turns a seek into a scan. If ' +
+           N'the different collation is deliberate, for case sensitivity or a language, it is fine ' +
+           N'and worth documenting. If it is an accident of a restore or a script run on the wrong ' +
+           N'server, it is worth correcting before something joins to it.'
+    FROM #Col c
+    JOIN #Obj o ON o.object_id = c.object_id
+    WHERE c.collation_name IS NOT NULL
+      AND @DbCollation IS NOT NULL
+      AND c.collation_name <> @DbCollation;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-013', ERROR_MESSAGE());
+END CATCH
+
+-- TYP-014  The same column name collated two different ways in two different tables. Columns with
+-- the same name are the ones most likely to be joined to each other, so this is where a collation
+-- conflict actually bites.
+BEGIN TRY
+    ;WITH mixed AS (
+        SELECT c.ColumnName, Collations = COUNT(DISTINCT c.collation_name)
+        FROM #Col c
+        WHERE c.collation_name IS NOT NULL
+        GROUP BY c.ColumnName
+        HAVING COUNT(DISTINCT c.collation_name) > 1
+    )
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'TYP-014', QUOTENAME(m.ColumnName) + N' (' + CAST(m.Collations AS nvarchar(10)) + N' collations)', NULL,
+           N'A column called ' + QUOTENAME(m.ColumnName) + N' exists in more than one table with ' +
+           N'different collations. Columns sharing a name are the ones most likely to be joined.',
+           N'Where it appears: ' + w.Detail,
+           N'Joining these two directly raises "cannot resolve the collation conflict". Adding a ' +
+           N'COLLATE clause to make it compile applies a function to the column, which stops the ' +
+           N'optimiser seeking on an index over it, so the query compiles and then scans. Settle on ' +
+           N'one collation for the pair.'
+    FROM mixed m
+    CROSS APPLY (
+        SELECT Detail = STRING_AGG(CAST(o.FullName + N' (' + c.collation_name + N')' AS nvarchar(max)), N'; ')
+                        WITHIN GROUP (ORDER BY o.FullName)
+        FROM #Col c JOIN #Obj o ON o.object_id = c.object_id
+        WHERE c.ColumnName = m.ColumnName AND c.collation_name IS NOT NULL
+    ) w;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('TYP-014', ERROR_MESSAGE());
 END CATCH
 
 -- ============================================================== SCORING =====

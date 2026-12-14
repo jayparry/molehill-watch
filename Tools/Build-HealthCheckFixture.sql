@@ -476,6 +476,69 @@ SELECT TOP (3000) 'g' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
 GO
 
 -- ---------------------------------------------------------------------------
+-- The data type museum: one column per fault, so a check that stops firing is
+-- obvious rather than lost among the others.
+--   TYP-001  text, ntext, image
+--   TYP-002  money held in float
+--   TYP-003  money and smallmoney
+--   TYP-004  datetime where datetime2 is smaller and exact
+--   TYP-005  (max) with no declared length
+--   TYP-007  char wide enough to be padding a name
+--   TYP-008  widths a tool handed out: 255, 4000, 8000
+--   TYP-009  varchar(1) called something that clearly holds more
+--   TYP-010  decimal(38,4)
+--   TYP-011  a yes or no that is not a bit
+--   TYP-012  sql_variant
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.TypeMuseum (
+    TypeMuseumId     int IDENTITY(1,1) NOT NULL CONSTRAINT PK_TypeMuseum PRIMARY KEY CLUSTERED,
+    LegacyNotes      text NULL,
+    LegacyUnicode    ntext NULL,
+    LegacyPicture    image NULL,
+    InvoiceAmount    float NOT NULL CONSTRAINT DF_TypeMuseum_InvoiceAmount DEFAULT (0),
+    DiscountRate     real  NOT NULL CONSTRAINT DF_TypeMuseum_DiscountRate DEFAULT (0),
+    LedgerValue      money NOT NULL CONSTRAINT DF_TypeMuseum_LedgerValue DEFAULT (0),
+    PettyCash        smallmoney NOT NULL CONSTRAINT DF_TypeMuseum_PettyCash DEFAULT (0),
+    CreatedOn        datetime NOT NULL CONSTRAINT DF_TypeMuseum_CreatedOn DEFAULT (GETDATE()),
+    ModifiedOn       datetime NOT NULL CONSTRAINT DF_TypeMuseum_ModifiedOn DEFAULT (GETDATE()),
+    CustomerReference         varchar(max) NULL,
+    CustomerName     char(60) NULL,
+    AddressLine      varchar(255) NULL,
+    LongDescription  nvarchar(4000) NULL,
+    EverythingElse   varchar(8000) NULL,
+    CustomerCode     varchar(1) NULL,          -- declared varchar with no length at all
+    HugePrecision    decimal(38,4) NULL,
+    IsActive         char(1) NOT NULL CONSTRAINT DF_TypeMuseum_IsActive DEFAULT ('Y'),
+    HasConsent       int NOT NULL CONSTRAINT DF_TypeMuseum_HasConsent DEFAULT (0),
+    AnythingAtAll    sql_variant NULL
+);
+GO
+INSERT dbo.TypeMuseum (LegacyNotes, CustomerReference, CustomerName, AddressLine, CustomerCode)
+SELECT TOP (2000) 'note', 'free text', 'a name', 'an address', 'x'
+FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
+-- TYP-013  A column collated differently from its own database.
+-- TYP-014  ...and the same column name collated two different ways in two
+-- different tables, which is where a collation conflict actually bites,
+-- because columns sharing a name are the ones that get joined.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.CollationA (
+    CollationAId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_CollationA PRIMARY KEY CLUSTERED,
+    AccountRef   varchar(50) COLLATE SQL_Latin1_General_CP1_CS_AS NOT NULL
+);
+GO
+CREATE TABLE dbo.CollationB (
+    CollationBId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_CollationB PRIMARY KEY CLUSTERED,
+    AccountRef   varchar(50) NOT NULL
+);
+GO
+INSERT dbo.CollationA (AccountRef) SELECT TOP (1200) 'ref' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+INSERT dbo.CollationB (AccountRef) SELECT TOP (1200) 'ref' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
 -- Make the database look USED, not merely new.
 --
 -- Without this every index in the fixture has been written to and never read,
