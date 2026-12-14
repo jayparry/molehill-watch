@@ -67,7 +67,10 @@ $expected = @(
     'TYP-008', 'TYP-009', 'TYP-010', 'TYP-011', 'TYP-012', 'TYP-013', 'TYP-014',
     'TYP-015', 'TYP-016', 'TYP-017',
     'NAM-001', 'NAM-002', 'NAM-003', 'NAM-004', 'NAM-005', 'NAM-006', 'NAM-007', 'NAM-008',
-    'OLD-001', 'OLD-002', 'OLD-003', 'OLD-004', 'OLD-005'
+    'OLD-001', 'OLD-002', 'OLD-003', 'OLD-004', 'OLD-005',
+    'COD-001', 'COD-002', 'COD-003', 'COD-004', 'COD-005',
+    'COD-006', 'COD-007', 'COD-008', 'COD-009', 'COD-010', 'COD-011',
+    'CFG-001', 'CFG-002', 'CFG-003', 'CFG-004', 'CFG-005', 'CFG-006'
 )
 
 # The three that only exist with @SampleData on. Asserted twice: that they fire when it is on, and
@@ -89,6 +92,11 @@ if (-not $Set.ContainsKey('SampleData')) { $Set['SampleData'] = 1 }
 # faked, so the abandoned-empty-table check would never fire here. Lowering the age is the
 # only way to prove the rest of its predicate works.
 if (-not $Set.ContainsKey('EmptyTableDays')) { $Set['EmptyTableDays'] = 0 }
+
+# Two more thresholds the fixture cannot reach honestly: nothing here has gone 30 days without a
+# statistics update, and nothing here is 500 MB. Lowering both proves the rest of each predicate.
+if (-not $Set.ContainsKey('StaleStatsDays'))    { $Set['StaleStatsDays'] = 0 }
+if (-not $Set.ContainsKey('MinCompressibleMB')) { $Set['MinCompressibleMB'] = 1 }
 
 if ($Rebuild) {
     if ($Database -ne 'MolehillHealthCheckFixture') { throw "-Rebuild only ever builds MolehillHealthCheckFixture, not $Database." }

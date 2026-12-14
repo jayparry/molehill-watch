@@ -688,6 +688,167 @@ BEGIN
 END
 GO
 
+-- ---------------------------------------------------------------------------
+-- Code. One module per fault.
+--   COD-001  SELECT * in a view
+--   COD-002  a procedure that never sets NOCOUNT
+--   COD-003  a scalar function SQL Server cannot inline (the WHILE loop is why)
+--   COD-004  a multi-statement table-valued function
+--   COD-005  a cursor
+--   COD-006  NOLOCK
+--   COD-007  dynamic SQL built by concatenating a parameter
+--   COD-008  views three deep
+--   COD-009  a module naming a table that no longer exists
+--   COD-010  WITH RECOMPILE on the whole procedure
+-- ---------------------------------------------------------------------------
+CREATE VIEW dbo.SelectStarView AS
+    SELECT * FROM dbo.Control;
+GO
+
+CREATE PROCEDURE dbo.NoisyProcedure
+AS
+BEGIN
+    -- deliberately missing the setting, so every statement reports its row count
+    SELECT TOP (1) ControlId FROM dbo.Control;
+END
+GO
+
+CREATE FUNCTION dbo.fnSlowScalar (@n int)
+RETURNS int
+AS
+BEGIN
+    -- a WHILE loop is one of the things that stops SQL Server inlining a scalar
+    -- function, which is what makes this the expensive kind
+    DECLARE @total int = 0, @i int = 0;
+    WHILE @i < @n
+    BEGIN
+        SET @total += @i;
+        SET @i += 1;
+    END
+    RETURN @total;
+END
+GO
+
+-- COD-011: the harmless kind. One expression, no loop, so SQL Server can fold
+-- it into the calling query and it costs nothing.
+CREATE FUNCTION dbo.fnInlineableScalar (@a int, @b int)
+RETURNS int
+AS
+BEGIN
+    RETURN ISNULL(@a, 0) + ISNULL(@b, 0);
+END
+GO
+
+CREATE FUNCTION dbo.fnMultiStatementTable (@n int)
+RETURNS @result TABLE (Value int NOT NULL)
+AS
+BEGIN
+    INSERT @result (Value) SELECT TOP (@n) ControlId FROM dbo.Control;
+    RETURN;
+END
+GO
+
+CREATE PROCEDURE dbo.LoopOverRows
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @id int;
+    DECLARE row_walker CURSOR LOCAL FAST_FORWARD FOR SELECT ControlId FROM dbo.Control;
+    OPEN row_walker;
+    FETCH NEXT FROM row_walker INTO @id;
+    WHILE @@FETCH_STATUS = 0 FETCH NEXT FROM row_walker INTO @id;
+    CLOSE row_walker; DEALLOCATE row_walker;
+END
+GO
+
+CREATE PROCEDURE dbo.ReadDirty
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT ControlId FROM dbo.Control WITH (NOLOCK);
+END
+GO
+
+CREATE PROCEDURE dbo.SearchByName @Name nvarchar(100)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    -- the parameter goes straight into the text, which is the injection
+    DECLARE @sql nvarchar(max) = N'SELECT ControlId FROM dbo.Control WHERE Name = ''' + @Name + N'''';
+    EXEC (@sql);
+END
+GO
+
+CREATE VIEW dbo.LayerOne   AS SELECT ControlId, Name FROM dbo.Control;
+GO
+CREATE VIEW dbo.LayerTwo   AS SELECT ControlId, Name FROM dbo.LayerOne;
+GO
+CREATE VIEW dbo.LayerThree AS SELECT ControlId, Name FROM dbo.LayerTwo;
+GO
+CREATE VIEW dbo.LayerFour  AS SELECT ControlId, Name FROM dbo.LayerThree;
+GO
+
+-- COD-009: created against a table that is then dropped. Deferred name
+-- resolution means this compiles and keeps compiling; it fails only when run.
+CREATE TABLE dbo.AboutToVanish (VanishId int NOT NULL);
+GO
+CREATE PROCEDURE dbo.ReadsAMissingTable
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT VanishId FROM dbo.AboutToVanish;
+END
+GO
+DROP TABLE dbo.AboutToVanish;
+GO
+
+CREATE PROCEDURE dbo.AlwaysRecompiles
+WITH RECOMPILE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT TOP (1) ControlId FROM dbo.Control;
+END
+GO
+
+-- ---------------------------------------------------------------------------
+-- Settings.
+--   CFG-001  compatibility level behind
+--   CFG-002  a scoped configuration changed from its default
+--   CFG-003  automatic statistics switched off
+--   CFG-004  Query Store not recording (off by default off Azure, so free)
+--   CFG-005  statistics not updated since the table changed substantially
+-- CFG-006 wants a table of 500 MB, which this fixture is not going to build;
+-- the test lowers @MinCompressibleMB instead.
+-- ---------------------------------------------------------------------------
+ALTER DATABASE MolehillHealthCheckFixture SET COMPATIBILITY_LEVEL = 140;
+GO
+ALTER DATABASE MolehillHealthCheckFixture SET AUTO_UPDATE_STATISTICS OFF;
+GO
+ALTER DATABASE SCOPED CONFIGURATION SET LEGACY_CARDINALITY_ESTIMATION = ON;
+GO
+-- SQL Server 2022 and Azure both switch Query Store on for a new database, so
+-- it has to be turned off deliberately to give the check something to find.
+ALTER DATABASE MolehillHealthCheckFixture SET QUERY_STORE = OFF;
+GO
+
+-- CFG-005: sample the statistics while the table is small, then make it much
+-- bigger. The statistics now describe a table that no longer exists, which is
+-- exactly the situation the check is for.
+CREATE TABLE dbo.StaleStatistics (
+    StaleId int IDENTITY(1,1) NOT NULL CONSTRAINT PK_StaleStatistics PRIMARY KEY CLUSTERED,
+    Grouping int NOT NULL
+);
+GO
+INSERT dbo.StaleStatistics (Grouping) SELECT TOP (100) 1 FROM sys.all_objects;
+GO
+CREATE NONCLUSTERED INDEX IX_StaleStatistics_Grouping ON dbo.StaleStatistics (Grouping);
+UPDATE STATISTICS dbo.StaleStatistics;
+GO
+INSERT dbo.StaleStatistics (Grouping)
+SELECT TOP (20000) 2 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
 PRINT N'';
 PRINT N'MolehillHealthCheckFixture built. It is wrong on purpose.';
 PRINT N'';

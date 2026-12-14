@@ -52,6 +52,9 @@ DECLARE @MinRows bigint = 1000;     -- tables smaller than this are skipped by s
 DECLARE @MaxRowsToSample bigint = 5000000;  -- only with @SampleData. A table bigger than this is
                                     -- skipped rather than scanned, and said to be skipped. The
                                     -- scan is what makes the finding a proof, so it is not sampled.
+DECLARE @StaleStatsDays int = 30;   -- statistics older than this, on a table that has changed
+                                    -- a lot since, are worth reporting
+DECLARE @MinCompressibleMB int = 500;  -- below this a table is not worth a compression discussion
 DECLARE @EmptyTableDays int = 90;  -- an empty table younger than this is a new table, not an
                                     -- abandoned one, and saying so during a release would be
                                     -- wrong every time
@@ -177,7 +180,24 @@ INSERT #Check (CheckCode, Category, Title, BaseWeight, Class, Confidence) VALUES
  ('OLD-002', 'Leftovers', N'Two tables with identical columns',             6.0, 'Warning', 'Medium'),
  ('OLD-003', 'Leftovers', N'Empty table, and not a new one',                4.0, 'Info',    'Medium'),
  ('OLD-004', 'Leftovers', N'Table is written to but never read',            5.0, 'Warning', 'Medium'),
- ('OLD-005', 'Leftovers', N'Schema with nothing in it',                     2.0, 'Info',    'High');
+ ('OLD-005', 'Leftovers', N'Schema with nothing in it',                     2.0, 'Info',    'High'),
+ ('COD-001', 'Code',      N'SELECT * in a view or procedure',               5.0, 'Warning', 'Medium'),
+ ('COD-002', 'Code',      N'Procedure without SET NOCOUNT ON',              3.0, 'Info',    'Medium'),
+ ('COD-003', 'Code',      N'Scalar function SQL Server cannot inline',      8.0, 'Warning', 'High'),
+ ('COD-011', 'Code',      N'Scalar function, but one that can be inlined',   2.0, 'Info',    'High'),
+ ('COD-004', 'Code',      N'Multi-statement table-valued function',         7.0, 'Warning', 'High'),
+ ('COD-005', 'Code',      N'Cursor in a module',                            5.0, 'Warning', 'Medium'),
+ ('COD-006', 'Code',      N'NOLOCK or READ UNCOMMITTED',                    7.0, 'Warning', 'Medium'),
+ ('COD-007', 'Code',      N'Dynamic SQL built by concatenation',            9.0, 'Warning', 'Low'),
+ ('COD-008', 'Code',      N'Views built on views built on views',           6.0, 'Warning', 'High'),
+ ('COD-009', 'Code',      N'Module refers to something that is not there',  8.0, 'Action',  'High'),
+ ('COD-010', 'Code',      N'WITH RECOMPILE on the whole procedure',         4.0, 'Info',    'High'),
+ ('CFG-001', 'Settings',  N'Compatibility level is behind',                 5.0, 'Warning', 'High'),
+ ('CFG-002', 'Settings',  N'Database setting changed from its default',     6.0, 'Warning', 'High'),
+ ('CFG-003', 'Settings',  N'Automatic statistics are switched off',         9.0, 'Action',  'High'),
+ ('CFG-004', 'Settings',  N'Query Store is not recording',                  7.0, 'Warning', 'High'),
+ ('CFG-005', 'Settings',  N'Statistics have not been updated in a long time',6.0, 'Warning', 'Medium'),
+ ('CFG-006', 'Settings',  N'Large table stored uncompressed',               6.0, 'Info',    'Medium');
 
 -- ============================================================= FINDINGS =====
 
@@ -2247,6 +2267,428 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('OLD-005', ERROR_MESSAGE());
+END CATCH
+
+-- ================================================================== CODE ====
+-- These read the text of the modules. Text is weaker evidence than metadata: a SELECT * inside a
+-- comment or a string literal reads the same as a real one, so the confidence on the text-based
+-- checks is set accordingly and the findings are written as something to look at, not as facts.
+
+CREATE TABLE #Mod (
+    object_id  int           NOT NULL PRIMARY KEY,
+    SchemaName sysname       NOT NULL,
+    ObjectName sysname       NOT NULL,
+    FullName   nvarchar(520) NOT NULL,
+    Kind       varchar(10)   NOT NULL,
+    Definition nvarchar(max) NULL,
+    Lines      int           NULL
+);
+
+BEGIN TRY
+    INSERT #Mod (object_id, SchemaName, ObjectName, FullName, Kind, Definition, Lines)
+    SELECT o.object_id, s.name, o.name,
+           QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), o.type,
+           m.definition,
+           LEN(m.definition) - LEN(REPLACE(m.definition, NCHAR(10), N'')) + 1
+    FROM sys.objects o
+    JOIN sys.schemas s     ON s.schema_id = o.schema_id
+    JOIN sys.sql_modules m ON m.object_id = o.object_id
+    WHERE o.is_ms_shipped = 0
+      AND o.type IN ('P', 'V', 'FN', 'IF', 'TF', 'TR');
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(modules)', N'Module definitions could not be read, so none of the code checks ran. ' +
+            N'This needs VIEW DEFINITION: ' + ERROR_MESSAGE());
+END CATCH
+
+-- is_inlineable only exists from SQL Server 2019. Reading it through dynamic SQL keeps the script
+-- from failing to compile on anything older, which matters only when @RunAnyway is used.
+CREATE TABLE #Inline (object_id int NOT NULL PRIMARY KEY, is_inlineable bit NOT NULL);
+BEGIN TRY
+    IF COL_LENGTH('sys.sql_modules', 'is_inlineable') IS NOT NULL
+        EXEC sp_executesql N'INSERT #Inline (object_id, is_inlineable)
+                             SELECT object_id, is_inlineable FROM sys.sql_modules WHERE is_inlineable IS NOT NULL;';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('(inlineable)', N'Could not read whether scalar functions can be inlined: ' + ERROR_MESSAGE());
+END CATCH
+
+-- COD-001  SELECT * in a view or a procedure.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-001', m.FullName, NULL,
+           N'The definition contains SELECT *.',
+           N'Kind: ' + CASE m.Kind WHEN 'V' THEN N'view' WHEN 'P' THEN N'procedure' ELSE N'module' END +
+           N'. Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           N'In a view this is worse than it looks: the column list is fixed when the view is ' +
+           N'created, so adding a column to the underlying table does not add it to the view, and ' +
+           N'dropping one leaves the view broken until it is refreshed. Everywhere else it means ' +
+           N'reading columns nothing wanted, which costs IO and can turn a covering index into a ' +
+           N'lookup. Name the columns.'
+    FROM #Mod m
+    WHERE m.Kind IN ('V', 'P')
+      AND (m.Definition LIKE N'%SELECT *%' OR m.Definition LIKE N'%SELECT' + NCHAR(13) + N'%*%FROM%');
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-001', ERROR_MESSAGE());
+END CATCH
+
+-- COD-002  A procedure that never says SET NOCOUNT ON.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-002', m.FullName, NULL,
+           N'This procedure does not set NOCOUNT on.',
+           N'Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           N'Without it, every statement sends a "rows affected" message back to the caller. For a ' +
+           N'procedure that runs a loop or a lot of small statements that is real network traffic ' +
+           N'for nothing, and some client libraries treat those messages as result sets and get ' +
+           N'confused by them. One line at the top of the procedure.'
+    FROM #Mod m
+    WHERE m.Kind = 'P'
+      -- Reading text has limits and this is one of them: a COMMENT reading "no SET NOCOUNT ON
+      -- here" contains the word and silences the check. Nothing short of parsing the module
+      -- properly would fix that, which is why this check is Medium confidence and Info class.
+      AND m.Definition NOT LIKE N'%NOCOUNT%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-002', ERROR_MESSAGE());
+END CATCH
+
+-- COD-003  Scalar functions. The ones SQL Server cannot inline are the expensive ones: they run
+-- once per row, outside the plan, and nothing in the plan shows their cost.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT CASE WHEN i.is_inlineable = 1 THEN 'COD-011' ELSE 'COD-003' END, m.FullName, NULL,
+           N'This is a scalar function' +
+           CASE WHEN i.object_id IS NULL THEN N'.'
+                WHEN i.is_inlineable = 1 THEN N', and SQL Server reports that it can be inlined.'
+                ELSE N', and SQL Server reports that it CANNOT be inlined.' END,
+           N'Inlineable: ' + CASE WHEN i.object_id IS NULL THEN N'not known on this version'
+                                  WHEN i.is_inlineable = 1 THEN N'yes' ELSE N'no' END +
+           N'. Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           CASE WHEN i.is_inlineable = 1
+                THEN N'Nothing to do while the database stays at compatibility level 150 or higher, ' +
+                     N'which is what allows the inlining. Worth knowing that dropping the ' +
+                     N'compatibility level would turn this back into a row-by-row call.'
+                ELSE N'A scalar function that cannot be inlined is called once per row, runs outside ' +
+                     N'the query plan, forces the whole query to run on a single thread, and shows ' +
+                     N'no cost in the plan at all - so a query that is slow for this reason looks ' +
+                     N'inexplicable. Rewriting it as an inline table-valued function used with ' +
+                     N'CROSS APPLY is the usual fix and is often dramatic. sys.dm_exec_function_stats ' +
+                     N'will show how often it is actually being called.' END
+    FROM #Mod m
+    LEFT JOIN #Inline i ON i.object_id = m.object_id
+    WHERE m.Kind = 'FN';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-003', ERROR_MESSAGE());
+END CATCH
+
+-- COD-004  Multi-statement table-valued functions.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-004', m.FullName, NULL,
+           N'This is a multi-statement table-valued function: it fills a table variable and returns it.',
+           N'Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           N'The optimiser cannot see inside it, so it guesses the row count of the result: 1 row ' +
+           N'before SQL Server 2014, 100 after, and from 2017 it may defer compilation and get it ' +
+           N'right. A guess of 100 against an actual million produces a plan built for the wrong ' +
+           N'problem - nested loops where a hash join was needed - and the query is slow for a ' +
+           N'reason that is invisible. An inline table-valued function, one single RETURN SELECT, ' +
+           N'is expanded into the calling query and estimated properly.'
+    FROM #Mod m
+    WHERE m.Kind = 'TF';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-004', ERROR_MESSAGE());
+END CATCH
+
+-- COD-005  Cursors.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-005', m.FullName, NULL,
+           N'The definition declares a cursor.',
+           N'Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           N'Sometimes right - running a procedure per row, building a script, maintenance that has ' +
+           N'to be done one object at a time. Often it is a set operation written as a loop, which ' +
+           N'is the single most common reason a stored procedure is slow. If it is wanted, LOCAL ' +
+           N'FAST_FORWARD is the cheapest form and is rarely what gets written by default.'
+    FROM #Mod m
+    WHERE m.Definition LIKE N'%DECLARE%CURSOR%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-005', ERROR_MESSAGE());
+END CATCH
+
+-- COD-006  NOLOCK. A correctness finding, not a performance one.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-006', m.FullName, NULL,
+           N'The definition uses NOLOCK or READ UNCOMMITTED.',
+           N'Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           N'This is a correctness question rather than a performance one, and it is usually ' +
+           N'adopted as a habit without anybody deciding. A read under NOLOCK can see rows twice, ' +
+           N'miss rows entirely, and read values that were never committed - not only during the ' +
+           N'write, but because a page split can move rows past the scan. On Azure SQL Database ' +
+           N'read committed snapshot isolation is on by default, so readers already do not block ' +
+           N'writers: the thing NOLOCK is usually reached for is already solved, and what is left ' +
+           N'is only the wrong answers.'
+    FROM #Mod m
+    WHERE m.Definition LIKE N'%NOLOCK%' OR m.Definition LIKE N'%READ UNCOMMITTED%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-006', ERROR_MESSAGE());
+END CATCH
+
+-- COD-007  Dynamic SQL stitched together with +. Low confidence on purpose: a concatenation of
+-- literals is harmless and reads the same as a concatenation of a parameter.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-007', m.FullName, NULL,
+           N'The definition builds a statement by concatenation and executes it.',
+           N'Uses EXEC or sp_executesql, and concatenates with +. Lines: ' +
+           CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           N'Read this one before believing it: concatenating literals is fine, and this check ' +
+           N'cannot tell those from a parameter. What matters is whether anything from outside ' +
+           N'reaches the string. If it does, that is SQL injection, and the fix is to pass values ' +
+           N'as parameters to sp_executesql rather than building them into the text, and to run ' +
+           N'identifiers through QUOTENAME. There is also a performance side: every distinct string ' +
+           N'is a separate plan in the cache.'
+    FROM #Mod m
+    -- the spaces are stripped before matching, because EXEC(@sql) and EXEC (@sql) are the same
+    -- thing and listing the spellings is how one gets missed
+    WHERE (REPLACE(m.Definition, N' ', N'') LIKE N'%EXEC(%'
+        OR REPLACE(m.Definition, N' ', N'') LIKE N'%EXECUTE(%'
+        OR m.Definition LIKE N'%sp_executesql%')
+      AND m.Definition LIKE N'%'' + %';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-007', ERROR_MESSAGE());
+END CATCH
+
+-- COD-008  Views on views on views. Depth is computed from the real dependency graph rather than
+-- guessed from the text.
+BEGIN TRY
+    ;WITH vdep AS (
+        SELECT ViewId = d.referencing_id, OnViewId = d.referenced_id
+        FROM sys.sql_expression_dependencies d
+        JOIN sys.objects v1 ON v1.object_id = d.referencing_id AND v1.type = 'V'
+        JOIN sys.objects v2 ON v2.object_id = d.referenced_id  AND v2.type = 'V'
+        WHERE d.referenced_id IS NOT NULL AND d.referencing_id <> d.referenced_id
+    ),
+    walk AS (
+        SELECT Root = v.ViewId, Node = v.OnViewId, Depth = 1 FROM vdep v
+        UNION ALL
+        SELECT w.Root, v.OnViewId, w.Depth + 1
+        FROM walk w JOIN vdep v ON v.ViewId = w.Node
+        WHERE w.Depth < 10
+    )
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-008', m.FullName, NULL,
+           N'This view is built on other views, ' + CAST(x.MaxDepth AS nvarchar(10)) + N' layers deep.',
+           N'Depth below this view: ' + CAST(x.MaxDepth AS nvarchar(10)) + N'.',
+           N'Each layer is expanded into the final query before it is optimised, so a predicate ' +
+           N'written at the top has to survive being pushed down through all of them, and often ' +
+           N'does not. The usual result is a query that reads far more than it returns, and a plan ' +
+           N'nobody can read. Views are also where a filter gets applied twice, or not at all, ' +
+           N'because the person writing the top layer could not see what the bottom one already did.'
+    FROM (SELECT Root, MaxDepth = MAX(Depth) FROM walk GROUP BY Root) x
+    JOIN #Mod m ON m.object_id = x.Root
+    WHERE x.MaxDepth >= 3
+    OPTION (MAXRECURSION 20);
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-008', ERROR_MESSAGE());
+END CATCH
+
+-- COD-009  A module naming something that no longer exists. Deferred name resolution means this
+-- compiles happily and fails only when the line is reached, which can be months later.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT DISTINCT 'COD-009', m.FullName, NULL,
+           N'This module refers to ' +
+           QUOTENAME(ISNULL(d.referenced_schema_name, N'dbo')) + N'.' + QUOTENAME(d.referenced_entity_name) +
+           N', which does not exist in this database.',
+           N'Missing object: ' + ISNULL(d.referenced_schema_name, N'dbo') + N'.' + d.referenced_entity_name + N'.',
+           N'SQL Server resolves names when the statement runs, not when the module is created, so ' +
+           N'this compiled without complaint and will fail the moment that line is reached. If the ' +
+           N'path is rare - an error branch, a month-end step - it can sit there for a long time. ' +
+           N'Either the object was dropped and this was missed, or the module was deployed ahead of ' +
+           N'something that never arrived.'
+    FROM sys.sql_expression_dependencies d
+    JOIN #Mod m ON m.object_id = d.referencing_id
+    WHERE d.referenced_id IS NULL
+      AND d.referenced_server_name IS NULL
+      AND d.referenced_database_name IS NULL
+      AND d.is_ambiguous = 0
+      AND d.referenced_entity_name IS NOT NULL
+      -- Schema-qualified only, and this matters. "UPDATE i SET ... FROM dbo.Invoice i" records an
+      -- unresolved dependency on the ALIAS i, because the UPDATE target is written as the alias.
+      -- That idiom is everywhere, so an unqualified unresolved name is far more often an alias
+      -- than a missing object, and reporting it would be wrong most of the time. The cost is that
+      -- an unqualified reference to a genuinely missing object is not caught here.
+      AND d.referenced_schema_name IS NOT NULL
+      AND OBJECT_ID(QUOTENAME(d.referenced_schema_name) + N'.' + QUOTENAME(d.referenced_entity_name)) IS NULL
+      AND TYPE_ID(d.referenced_entity_name) IS NULL;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-009', ERROR_MESSAGE());
+END CATCH
+
+-- COD-010  WITH RECOMPILE on the whole procedure.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'COD-010', m.FullName, NULL,
+           N'This procedure is created WITH RECOMPILE, so its plan is rebuilt on every call.',
+           N'Lines: ' + CAST(ISNULL(m.Lines, 0) AS nvarchar(10)) + N'.',
+           N'Usually added to cure one statement whose plan was wrong for some parameters. It ' +
+           N'applies to the whole procedure, so every statement in it pays for compilation on every ' +
+           N'call, and the plans never appear in the cache where anybody could look at them. ' +
+           N'OPTION (RECOMPILE) on the one statement that needs it does the same job and costs a ' +
+           N'fraction as much.'
+    FROM #Mod m
+    WHERE m.Kind = 'P'
+      AND m.Definition LIKE N'%WITH RECOMPILE%';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('COD-010', ERROR_MESSAGE());
+END CATCH
+
+-- ============================================================== SETTINGS ====
+
+-- CFG-001  Compatibility level.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'CFG-001', N'(whole database)', NULL,
+           N'The database is at compatibility level ' + CAST(d.compatibility_level AS nvarchar(10)) + N'.',
+           N'Compatibility level: ' + CAST(d.compatibility_level AS nvarchar(10)) +
+           N'. 150 is SQL Server 2019, 160 is 2022, 170 is 2025.',
+           N'Below 150 the database does not get scalar function inlining, batch mode on rowstore, ' +
+           N'table variable deferred compilation or memory grant feedback - the features that fix ' +
+           N'the problems people most often blame on the database. Moving up is a setting, and the ' +
+           N'work is the testing: Query Store makes that tractable, because a regression can be ' +
+           N'spotted and the old plan forced while it is investigated.'
+    FROM sys.databases d
+    WHERE d.database_id = DB_ID()
+      AND d.compatibility_level < 150;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('CFG-001', ERROR_MESSAGE());
+END CATCH
+
+-- CFG-002  Database scoped configurations that have been changed from their default.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'CFG-002', N'(setting) ' + dsc.name, NULL,
+           N'The database scoped configuration ' + dsc.name + N' is set to ' +
+           ISNULL(CAST(dsc.value AS nvarchar(100)), N'NULL') + N', which is not its default.',
+           N'Setting: ' + dsc.name + N'. Value: ' + ISNULL(CAST(dsc.value AS nvarchar(100)), N'NULL') +
+           N'. Value for secondary: ' + ISNULL(CAST(dsc.value_for_secondary AS nvarchar(100)), N'(same)') + N'.',
+           N'Changed settings are rarely wrong, and they are almost always undocumented. Each one ' +
+           N'was a fix for something, and the something is usually forgotten long before the ' +
+           N'setting is. LEGACY_CARDINALITY_ESTIMATION in particular keeps the whole database on ' +
+           N'the pre-2014 estimator, which was often the quick way out of one regression and is ' +
+           N'then paid for on every query afterwards. Worth a note in the runbook saying why.'
+    FROM sys.database_scoped_configurations dsc
+    WHERE dsc.is_value_default = 0;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('CFG-002', ERROR_MESSAGE());
+END CATCH
+
+-- CFG-003  Automatic statistics switched off.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'CFG-003', N'(whole database)', NULL,
+           N'Automatic statistics are switched off: ' +
+           CASE WHEN d.is_auto_create_stats_on = 0 AND d.is_auto_update_stats_on = 0 THEN N'both creation and updating'
+                WHEN d.is_auto_create_stats_on = 0 THEN N'creation'
+                ELSE N'updating' END + N'.',
+           N'AUTO_CREATE_STATISTICS: ' + CASE WHEN d.is_auto_create_stats_on = 1 THEN N'on' ELSE N'OFF' END +
+           N'. AUTO_UPDATE_STATISTICS: ' + CASE WHEN d.is_auto_update_stats_on = 1 THEN N'on' ELSE N'OFF' END + N'.',
+           N'The optimiser decides everything - join order, join type, memory, whether to seek or ' +
+           N'scan - from statistics. Without automatic maintenance they go stale as the data grows, ' +
+           N'and plans built on them get steadily worse in a way that looks like the server getting ' +
+           N'slower. This is sometimes switched off deliberately where a maintenance job updates ' +
+           N'statistics on a schedule instead; if no such job exists, switch it back on.'
+    FROM sys.databases d
+    WHERE d.database_id = DB_ID()
+      AND (d.is_auto_create_stats_on = 0 OR d.is_auto_update_stats_on = 0);
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('CFG-003', ERROR_MESSAGE());
+END CATCH
+
+-- CFG-004  Query Store not recording.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'CFG-004', N'(whole database)', NULL,
+           N'Query Store is ' + q.actual_state_desc + N', where it is meant to be ' + q.desired_state_desc + N'.',
+           N'Actual: ' + q.actual_state_desc + N'. Desired: ' + q.desired_state_desc +
+           N'. Read-only reason code: ' + CAST(q.readonly_reason AS nvarchar(10)) +
+           N'. Storage used: ' + FORMAT(q.current_storage_size_mb, 'N0') + N' MB of ' +
+           FORMAT(q.max_storage_size_mb, 'N0') + N' MB.',
+           N'Query Store is the only thing that remembers what a query used to do. Without it, ' +
+           N'"this was fast last month" cannot be checked, a plan regression cannot be found, and ' +
+           N'automatic plan correction has nothing to work from. The usual cause of it going ' +
+           N'read-only is simply running out of its own storage, which is a setting rather than a ' +
+           N'problem: raise the maximum, or shorten the retention, and set it back to READ_WRITE.'
+    FROM sys.database_query_store_options q
+    WHERE q.actual_state_desc <> N'READ_WRITE';
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('CFG-004', ERROR_MESSAGE());
+END CATCH
+
+-- CFG-005  Statistics that have not been looked at in a long time on a table that has changed.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'CFG-005', o.FullName + N'.' + QUOTENAME(st.name), o.[Rows],
+           N'These statistics were last updated ' +
+           CAST(DATEDIFF(day, sp.last_updated, GETUTCDATE()) AS nvarchar(10)) + N' days ago, and ' +
+           FORMAT(sp.modification_counter, 'N0') + N' rows have changed since.',
+           N'Last updated: ' + CONVERT(nvarchar(20), sp.last_updated, 120) +
+           N'. Rows when sampled: ' + FORMAT(sp.rows_sampled, 'N0') + N' of ' + FORMAT(sp.rows, 'N0') +
+           N'. Changes since: ' + FORMAT(sp.modification_counter, 'N0') + N'.',
+           N'The optimiser believes these numbers. When they describe a table that has since ' +
+           N'changed substantially, it plans for a table that no longer exists, and the symptom is ' +
+           N'a query that was fine and is now not. Updating statistics is cheap compared with ' +
+           N'rebuilding an index and is usually the first thing worth trying.'
+    FROM sys.stats st
+    JOIN #Obj o ON o.object_id = st.object_id
+    CROSS APPLY sys.dm_db_stats_properties(st.object_id, st.stats_id) sp
+    WHERE o.[Rows] >= @MinRows
+      AND sp.last_updated IS NOT NULL
+      AND sp.last_updated < DATEADD(day, -@StaleStatsDays, GETUTCDATE())
+      AND sp.modification_counter > sp.rows / 5;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('CFG-005', N'Statistics freshness could not be read. sys.dm_db_stats_properties needs ' +
+            N'more than VIEW DATABASE STATE on each table: ' + ERROR_MESSAGE());
+END CATCH
+
+-- CFG-006  Large tables with no compression. On Azure this is a bill, not just a disk.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT 'CFG-006', o.FullName, o.[Rows],
+           N'This table is ' + FORMAT(o.ReservedPages * 8 / 1024.0, 'N0') + N' MB and is not compressed.',
+           N'Rows: ' + FORMAT(o.[Rows], 'N0') + N'. Reserved: ' + FORMAT(o.ReservedPages * 8 / 1024.0, 'N0') + N' MB.',
+           N'Row and page compression trade CPU for space, and on Azure SQL Database space is ' +
+           N'billed directly, so the trade is usually worth making on a table this size. It also ' +
+           N'means more rows per page, so more of the table fits in memory and scans read fewer ' +
+           N'pages - which often makes reads faster rather than slower. sp_estimate_data_compression_savings ' +
+           N'will say what this one would save before anything is changed.'
+    FROM #Obj o
+    WHERE o.ReservedPages * 8 / 1024.0 >= @MinCompressibleMB
+      AND NOT EXISTS (
+            SELECT 1 FROM sys.partitions p
+            WHERE p.object_id = o.object_id AND p.data_compression > 0
+          );
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('CFG-006', ERROR_MESSAGE());
 END CATCH
 
 -- ============================================================== SCORING =====
