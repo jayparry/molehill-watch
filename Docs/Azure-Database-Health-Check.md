@@ -249,15 +249,24 @@ characters by default and the file then looks complete until somebody scrolls to
 `Tools\Save-HealthCheckReport.ps1` runs the same script and writes the file, and refuses to save
 one whose length does not match the length the script says it should be.
 
-Each finding carries three things that are deliberately kept apart:
+Each finding carries four things that are deliberately kept apart:
 
-- **Impact**, a number out of 100. It is **not** how bad the check is. The same mistake on a
-  200-row lookup table and on a 90-million-row table is not the same problem, so the weight of
-  each check is scaled by the size of what it was found on
+- **Impact**, a number out of 100: **how serious the finding is**, and nothing else. A column
+  typed `text` scores 90 whether the table holds eight rows or eight million, because Microsoft
+  removing the type does not care how full it is
+- **Rows**, the size of what the finding was found on, shown separately rather than folded into
+  the impact. Findings are ranked by impact and then, among equally serious ones, the larger table
+  is listed first. A finding with no table behind it - a database setting - sorts to the top of its
+  band, because it has no row count for applying to everything rather than for being small
 - **Class** - **Action** means it is costing something now, **Warning** means it probably wants
   fixing but a person has to judge it, **Info** implies no action at all
 - **Confidence** - how far that check can be trusted on its own evidence. Some of them are
   inherently approximate and say so rather than being dressed up
+
+Impact used to be multiplied by the size of the table, which put a `text` column on a small table
+at 27 and an awkward column name at 60. The size argument is a real one, but multiplying the two
+together produced a number that measured neither, so they are now kept apart: seriousness ranks,
+size orders.
 
 Grid 4 matters more than it looks. A short report is not the same as a clean database, and that
 grid is how the difference is visible.

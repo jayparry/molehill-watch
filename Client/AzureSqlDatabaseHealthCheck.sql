@@ -3160,25 +3160,37 @@ BEGIN CATCH
 END CATCH
 
 -- ============================================================== SCORING =====
--- Impact is not the same thing as how bad the check is. The same mistake on a 200-row lookup table
--- and on a 90-million-row table is not the same problem, so weight is scaled by the size of what it
--- was found on. A finding with no table behind it (a database setting, say) stays at full weight.
+-- Impact is HOW SERIOUS THE FINDING IS, and nothing else.
 --
---   Impact = BaseWeight * 10 * Scale,  clamped to 1..100
---   Scale  = 0.3 + 0.7 * (LOG10(rows + 10) / 8.0),  clamped to 0.3..1.0
+--   Impact = BaseWeight * 10,  clamped to 1..100
+--
+-- It used to be multiplied by the size of the table the finding was found on, on the argument that
+-- the same mistake on 200 rows and on 90 million rows is not the same problem. That argument is
+-- true and the implementation was still wrong, because it multiplied two different ideas together
+-- and the result measured neither. A deprecated type is a deprecated type whether the table holds
+-- eight rows or eight million: Microsoft removing it does not care how full it is. Under the old
+-- formula a text column on a small table scored 27 while an awkward column name scored 60, which
+-- is not a defensible order however it is explained.
+--
+-- Size has not been thrown away. It is carried on every finding as RowsForScale, shown in its own
+-- column, and used to ORDER findings that are equally serious - so the worst kind of problem is
+-- always at the top, and among equals the biggest table comes first. Ranking and ordering, kept
+-- apart, rather than multiplied into one number that means neither.
+--
+-- The decay divisor below is deliberately NOT recalibrated to keep old scores. Removing the
+-- multiplier only raises the deduction for findings that were being scaled down, so the only
+-- databases whose score changes are the ones the size weighting was flattering - which is exactly
+-- the change being made. Moving the divisor as well would shift the score of databases where
+-- nothing changed, and that would be a second, unasked-for change hidden inside the first.
+-- Measured: MolehillAdmin has no size-scaled findings at all and scores 57 either way; the
+-- deliberately dreadful fixture goes from a deduction of 234 to 382, and was already at the floor.
 
 UPDATE f
-SET Impact = CASE WHEN v.Raw < 1   THEN 1
-                  WHEN v.Raw > 100 THEN 100
-                  ELSE CAST(ROUND(v.Raw, 0) AS int) END
+SET Impact = CASE WHEN c.BaseWeight * 10.0 < 1   THEN 1
+                  WHEN c.BaseWeight * 10.0 > 100 THEN 100
+                  ELSE CAST(ROUND(c.BaseWeight * 10.0, 0) AS int) END
 FROM #Finding f
-JOIN #Check c ON c.CheckCode = f.CheckCode
-CROSS APPLY (SELECT Unclamped = 0.3 + 0.7 * (LOG10(CAST(ISNULL(f.RowsForScale, 0) AS float) + 10.0) / 8.0)) u
-CROSS APPLY (SELECT Scale = CASE WHEN f.RowsForScale IS NULL THEN 1.0
-                                 WHEN u.Unclamped > 1.0 THEN 1.0
-                                 WHEN u.Unclamped < 0.3 THEN 0.3
-                                 ELSE u.Unclamped END) s
-CROSS APPLY (SELECT Raw = CAST(c.BaseWeight AS float) * 10.0 * s.Scale) v;
+JOIN #Check c ON c.CheckCode = f.CheckCode;
 
 -- Findings somebody has already read and decided about. The pattern is matched against the object
 -- name WITHOUT the square brackets the report wraps the parts in, so an acknowledgement is written
@@ -3276,8 +3288,11 @@ SELECT  [Health check]      = N'Azure SQL Database - database design review',
         [Checks not run]    = (SELECT COUNT(*) FROM #NotChecked),
         [Run at UTC]        = @StartedAt,
         [Seconds]           = CAST(DATEDIFF(millisecond, @StartedAt, SYSUTCDATETIME()) / 1000.0 AS decimal(8,2)),
-        [Note]              = N'Score is 100 * EXP(-deduction / 60), where each Action finding ' +
-                              N'contributes its impact over 8 and each Warning its impact over 30. ' +
+        [Note]              = N'Impact is how serious a finding is, out of 100, and does not vary ' +
+                              N'with the size of the table - size orders findings that are equally ' +
+                              N'serious, and is shown against each one. Score is 100 * EXP(-deduction ' +
+                              N'/ 60), where each Action finding contributes its impact over 8 and ' +
+                              N'each Warning its impact over 30. ' +
                               N'It summarises THESE checks and is not a verdict on the database: a ' +
                               N'high score does not mean there is nothing wrong, only that nothing ' +
                               N'here found it. Read grid 4 before trusting a good one.';
@@ -3306,6 +3321,7 @@ SELECT  [Impact]         = f.Impact,
         [Category]       = c.Category,
         [What]           = c.Title,
         [Object]         = f.ObjectName,
+        [Rows]           = f.RowsForScale,
         [Detail]         = f.Detail,
         [Evidence]       = f.Evidence,
         [Recommendation] = f.Recommendation
@@ -3313,8 +3329,13 @@ FROM #Finding f
 JOIN #Check c ON c.CheckCode = f.CheckCode
 WHERE (@IncludeInfo = 1 OR c.Class <> 'Info')
   AND f.ParkedReason IS NULL
+-- Seriousness ranks. Size orders what is equally serious, so the biggest table comes first among
+-- a dozen findings of the same kind, without being allowed to outrank a more serious finding.
+-- A finding with no table behind it - a database setting - sorts to the top of its band rather
+-- than the bottom: it has no row count because it applies to everything, not because it is small.
 ORDER BY f.Impact DESC,
          CASE c.Class WHEN 'Action' THEN 1 WHEN 'Warning' THEN 2 ELSE 3 END,
+         CASE WHEN f.RowsForScale IS NULL THEN 0 ELSE 1 END, f.RowsForScale DESC,
          f.CheckCode, f.ObjectName;
 
 -- ========================================================= RESULT SET 4 =====
@@ -3338,7 +3359,7 @@ SELECT  [Impact]     = f.Impact,
 FROM #Finding f
 WHERE f.FixScript IS NOT NULL
   AND f.ParkedReason IS NULL
-ORDER BY f.Impact DESC, f.CheckCode, f.ObjectName;
+ORDER BY f.Impact DESC, CASE WHEN f.RowsForScale IS NULL THEN 0 ELSE 1 END, f.RowsForScale DESC, f.CheckCode, f.ObjectName;
 
 -- ========================================================= RESULT SET 6 =====
 -- What was found, read, agreed with and put off until a date. These are NOT hidden: they are here,
@@ -3359,7 +3380,8 @@ SELECT  [Comes back]     = CASE WHEN f.ParkedUntil IS NULL THEN N'not until some
 FROM #Finding f
 JOIN #Check c ON c.CheckCode = f.CheckCode
 WHERE f.ParkedReason IS NOT NULL
-ORDER BY CASE WHEN f.ParkedUntil IS NULL THEN 1 ELSE 0 END, f.ParkedUntil, f.Impact DESC;
+ORDER BY CASE WHEN f.ParkedUntil IS NULL THEN 1 ELSE 0 END, f.ParkedUntil, f.Impact DESC,
+         CASE WHEN f.RowsForScale IS NULL THEN 0 ELSE 1 END, f.RowsForScale DESC;
 
 -- ========================================================= RESULT SET 7 =====
 -- The same findings as a document rather than a grid: one self-contained HTML file with no
@@ -3373,16 +3395,17 @@ BEGIN
     -- function to call: this script creates nothing permanent, so the REPLACE chain is written out.
     CREATE TABLE #Enc (
         FindingId int NOT NULL PRIMARY KEY,
-        Impact int NOT NULL, Class varchar(12) NOT NULL, Confidence varchar(8) NOT NULL,
+        Impact int NOT NULL, RowsForScale bigint NULL,
+        Class varchar(12) NOT NULL, Confidence varchar(8) NOT NULL,
         CheckCode varchar(12) NOT NULL, Category varchar(40) NOT NULL,
         Title nvarchar(400) NULL, ObjectName nvarchar(1200) NULL,
         Detail nvarchar(max) NULL, Evidence nvarchar(max) NULL,
         Recommendation nvarchar(max) NULL, FixScript nvarchar(max) NULL
     );
 
-    INSERT #Enc (FindingId, Impact, Class, Confidence, CheckCode, Category, Title, ObjectName,
+    INSERT #Enc (FindingId, Impact, RowsForScale, Class, Confidence, CheckCode, Category, Title, ObjectName,
                  Detail, Evidence, Recommendation, FixScript)
-    SELECT f.FindingId, f.Impact, c.Class, c.Confidence, f.CheckCode, c.Category,
+    SELECT f.FindingId, f.Impact, f.RowsForScale, c.Class, c.Confidence, f.CheckCode, c.Category,
            REPLACE(REPLACE(REPLACE(c.Title,            N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
            REPLACE(REPLACE(REPLACE(f.ObjectName,       N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
            REPLACE(REPLACE(REPLACE(f.Detail,           N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
@@ -3612,11 +3635,13 @@ that could not be run is near the end and is worth reading before trusting a sho
     SET @H = @H + N'</table>
 
 <h2>Findings</h2>
-<p class="note">Worst first. <b>Impact</b> is scaled by the size of the object it was found on, so the
-same mistake scores higher on a large table than a small one. <b>Act on</b> means it is costing
-something now; <b>warning</b> means it probably wants fixing but needs a judgement; <b>information</b>
-implies no action. <b>Confidence</b> is separate, and says how far that particular check can be
-trusted on its own evidence.</p>';
+<p class="note">Worst first. <b>Impact</b> is how serious the finding is, out of 100, and nothing
+else: it does not vary with how big the table is. Where findings are equally serious the larger
+table is listed first, and the row count is shown against each one so you can see it rather than
+have it quietly fold into the number. <b>Act on</b> means it is costing something now;
+<b>warning</b> means it probably wants fixing but needs a judgement; <b>information</b> implies no
+action. <b>Confidence</b> is separate, and says how far that particular check can be trusted on its
+own evidence.</p>';
 
     SET @H = @H + ISNULL((
         SELECT STRING_AGG(CAST(
@@ -3626,13 +3651,16 @@ trusted on its own evidence.</p>';
             N'<span class="note">' + e.CheckCode + N' &#183; ' + e.Category +
             N' &#183; ' + CASE e.Class WHEN 'Action' THEN N'act on' WHEN 'Warning' THEN N'warning' ELSE N'information' END +
             N' &#183; ' + LOWER(e.Confidence) + N' confidence</span></div>' +
-            ISNULL(N'<div class="obj">' + e.ObjectName + N'</div>', N'') +
+            ISNULL(N'<div class="obj">' + e.ObjectName +
+                   ISNULL(N' <span class="note">' + FORMAT(e.RowsForScale, 'N0') +
+                          CASE WHEN e.RowsForScale = 1 THEN N' row</span>' ELSE N' rows</span>' END, N'') +
+                   N'</div>', N'') +
             ISNULL(N'<p>' + e.Detail + N'</p>', N'') +
             ISNULL(N'<div class="lbl">Evidence</div><p class="ev">' + e.Evidence + N'</p>', N'') +
             ISNULL(N'<div class="lbl">What to do</div><p>' + e.Recommendation + N'</p>', N'') +
             ISNULL(N'<div class="lbl">Suggested statement, to read before running</div><pre>' + e.FixScript + N'</pre>', N'') +
             N'</div>' AS nvarchar(max)), N'')
-            WITHIN GROUP (ORDER BY e.Impact DESC, e.Class, e.CheckCode, e.ObjectName)
+            WITHIN GROUP (ORDER BY e.Impact DESC, e.Class, CASE WHEN e.RowsForScale IS NULL THEN 0 ELSE 1 END, e.RowsForScale DESC, e.CheckCode, e.ObjectName)
         FROM #Enc e
     ), N'<p>No findings.</p>');
 

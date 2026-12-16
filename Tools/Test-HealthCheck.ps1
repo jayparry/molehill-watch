@@ -662,6 +662,77 @@ if ($ackProblems.Count) {
     Write-Host '  PASS  parked findings leave the list, keep their score, and come back on their date' -ForegroundColor Green
 }
 
+# ---------------------------------------------------------------------------------------------
+# What Impact means. It is the seriousness of the finding and nothing else - it used to be
+# multiplied by the size of the table, which put a deprecated type on a small table BELOW an
+# awkward column name, and that is not a defensible order however it is explained.
+#
+# Size still matters, but as the thing that orders findings of equal seriousness rather than as a
+# multiplier hidden inside the number. These assertions pin both halves of that, because the
+# attraction of folding size back into the score will come round again.
+# ---------------------------------------------------------------------------------------------
+$impactProblems = @()
+$fGrid = $ds.Tables[2]
+
+# Impact is a pure function of the check, so every finding of one check scores the same wherever
+# it was found. Under the old formula the same check scored differently on different tables.
+$spread = $fGrid | Group-Object { $_['Check'] } |
+          Where-Object { @($_.Group | ForEach-Object { [int]$_['Impact'] } | Sort-Object -Unique).Count -gt 1 }
+foreach ($g in $spread) {
+    $seen = (@($g.Group | ForEach-Object { [int]$_['Impact'] } | Sort-Object -Unique) -join ', ')
+    $impactProblems += "$($g.Name) scored $seen on different objects, so impact still varies with something other than the check"
+}
+
+# The case that started this: a type deprecated in 2005 must outrank an awkward name.
+$worst = @{}
+foreach ($r in $fGrid) {
+    $k = [string]$r['Check']
+    if (-not $worst.ContainsKey($k)) { $worst[$k] = [int]$r['Impact'] }
+}
+if ($worst.ContainsKey('TYP-001') -and $worst.ContainsKey('NAM-002')) {
+    if ($worst['TYP-001'] -le $worst['NAM-002']) {
+        $impactProblems += ("a deprecated data type (TYP-001, $($worst['TYP-001'])) does not outrank an " +
+                            "awkward name (NAM-002, $($worst['NAM-002']))")
+    }
+} else { $impactProblems += 'the fixture no longer produces both TYP-001 and NAM-002, so the ordering rule is untested' }
+
+# The grid carries the size rather than hiding it in the number.
+if (-not $fGrid.Columns.Contains('Rows')) { $impactProblems += 'the findings grid does not show the row count the ordering uses' }
+
+# Ordering: impact descending, and within one impact band the bigger table first, with
+# whole-database findings at the top of their band.
+# Class sits between impact and size in the sort, so a sized Action legitimately precedes a
+# whole-database Warning of the same impact. Only compare inside one (impact, class) band.
+$prevImpact = [int]::MaxValue; $prevClass = ''; $prevRank = 0; $prevRows = [long]::MaxValue
+foreach ($r in $fGrid) {
+    $imp   = [int]$r['Impact']
+    $class = [string]$r['Class']
+    $rows  = $(if ($r['Rows'] -is [DBNull]) { $null } else { [long]$r['Rows'] })
+    $rank  = $(if ($null -eq $rows) { 0 } else { 1 })
+    if ($imp -gt $prevImpact) {
+        $impactProblems += "the findings grid is not ordered by impact: $imp came after $prevImpact"; break
+    }
+    if ($imp -eq $prevImpact -and $class -eq $prevClass) {
+        # whole-database findings sort FIRST in the band, so the rank must never go back down
+        if ($rank -lt $prevRank) {
+            $impactProblems += "a whole-database finding came after a sized one at impact $imp ($class)"; break
+        }
+        if ($rank -eq 1 -and $prevRank -eq 1 -and $rows -gt $prevRows) {
+            $impactProblems += "at impact $imp ($class) a $rows-row finding came after a $prevRows-row one"; break
+        }
+    }
+    $prevImpact = $imp; $prevClass = $class; $prevRank = $rank
+    $prevRows = $(if ($null -eq $rows) { [long]::MaxValue } else { $rows })
+}
+
+if ($impactProblems.Count) {
+    $fail = $true
+    Write-Host '  FAIL  impact does not mean what it says:' -ForegroundColor Red
+    $impactProblems | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
+} else {
+    Write-Host '  PASS  impact is seriousness alone, and size orders what is equally serious' -ForegroundColor Green
+}
+
 Write-Host ''
 if ($fail) { Write-Host '  FAILED' -ForegroundColor Red; exit 1 }
 Write-Host '  PASSED' -ForegroundColor Green
