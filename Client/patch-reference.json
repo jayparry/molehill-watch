@@ -1,5 +1,5 @@
 {
-  "Downloaded": "2026-12-09T20:05:27",
+  "Downloaded": "2026-12-16T16:46:55",
   "Rows": [
     {
       "Product": "SQL Server",
@@ -7105,11 +7105,11 @@
       "Major": 10,
       "Minor": 0,
       "BuildNumber": 14393,
-      "Revision": 9782,
+      "Revision": 9784,
       "ServicePack": null,
       "UpdateName": "Security Update",
       "CuNumber": null,
-      "KB": "5134786",
+      "KB": "5143581",
       "ReleaseDate": "2026-12-08",
       "Source": "2026-Dec"
     },
@@ -7119,11 +7119,11 @@
       "Major": 10,
       "Minor": 0,
       "BuildNumber": 17763,
-      "Revision": 9623,
+      "Revision": 9625,
       "ServicePack": null,
       "UpdateName": "Security Update",
       "CuNumber": null,
-      "KB": "5134640",
+      "KB": "5143582",
       "ReleaseDate": "2026-12-08",
       "Source": "2026-Dec"
     },
@@ -7133,11 +7133,11 @@
       "Major": 10,
       "Minor": 0,
       "BuildNumber": 20348,
-      "Revision": 6016,
+      "Revision": 6019,
       "ServicePack": null,
       "UpdateName": "Security Update",
       "CuNumber": null,
-      "KB": "5133464",
+      "KB": "5143584",
       "ReleaseDate": "2026-12-08",
       "Source": "2026-Dec"
     },
@@ -7147,11 +7147,11 @@
       "Major": 10,
       "Minor": 0,
       "BuildNumber": 26100,
-      "Revision": 34029,
+      "Revision": 34034,
       "ServicePack": null,
       "UpdateName": "Security Update",
       "CuNumber": null,
-      "KB": "5134635",
+      "KB": "5143580",
       "ReleaseDate": "2026-12-08",
       "Source": "2026-Dec"
     },
