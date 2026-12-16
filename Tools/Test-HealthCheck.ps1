@@ -368,6 +368,61 @@ if ($brandProblems.Count) {
     Write-Host '  PASS  both house styles carry the same findings, and both say who wrote them' -ForegroundColor Green
 }
 
+# ---------------------------------------------------------------------------------------------
+# The sign-in block. Save-HealthCheckReport.ps1 and Get-AzureSqlDatabaseReport.ps1 both carry it
+# word for word, because each has to stay a single file you can hand to somebody. Copied code
+# drifts, and the half that drifts is always the half nobody is running that week, so this
+# compares the two copies. It needs no database, which is why it runs even on a bad day.
+# ---------------------------------------------------------------------------------------------
+$startMark = '# --------------------------------------------------------------------------------- sign-in --'
+$endMark   = '# ------------------------------------------------------------------------- end of shared block'
+$copies = @{}
+foreach ($f in 'Tools\Save-HealthCheckReport.ps1', 'Client\Get-AzureSqlDatabaseReport.ps1') {
+    # Not $full: this script already has a [switch] $Full parameter, and PowerShell variable
+    # names are case-insensitive, so assigning a path to it throws a cast error from the
+    # parameter's own type that says nothing about where it came from.
+    $copyPath = Join-Path (Split-Path $PSScriptRoot -Parent) $f
+    $text = if (Test-Path $copyPath) { [IO.File]::ReadAllText($copyPath) } else { $null }
+    if ($null -eq $text) { $copies[$f] = $null; continue }
+    $a = $text.IndexOf($startMark)
+    $b = $text.IndexOf($endMark)
+    $copies[$f] = if ($a -lt 0 -or $b -lt $a) { $null } else { $text.Substring($a, $b - $a + $endMark.Length) }
+}
+$absent = @($copies.Keys | Where-Object { -not $copies[$_] } | Sort-Object)
+if ($absent.Count) {
+    $fail = $true
+    Write-Host "  FAIL  no sign-in block found in: $($absent -join ', ')" -ForegroundColor Red
+} elseif ($copies['Tools\Save-HealthCheckReport.ps1'] -ne $copies['Client\Get-AzureSqlDatabaseReport.ps1']) {
+    $fail = $true
+    Write-Host '  FAIL  the two copies of the sign-in block have drifted apart' -ForegroundColor Red
+    $x = ($copies['Tools\Save-HealthCheckReport.ps1']      -split "`r?`n")
+    $y = ($copies['Client\Get-AzureSqlDatabaseReport.ps1'] -split "`r?`n")
+    for ($i = 0; $i -lt [Math]::Max($x.Count, $y.Count); $i++) {
+        $xa = if ($i -lt $x.Count) { $x[$i] } else { '(end)' }
+        $ya = if ($i -lt $y.Count) { $y[$i] } else { '(end)' }
+        if ($xa -ne $ya) { Write-Host "          first difference at line $($i + 1):" -ForegroundColor Red
+                           Write-Host "            Save-HealthCheckReport: $xa" -ForegroundColor Red
+                           Write-Host "            Get-AzureSqlDatabaseReport: $ya" -ForegroundColor Red; break }
+    }
+} else {
+    $lines = ($copies['Tools\Save-HealthCheckReport.ps1'] -split "`r?`n").Count
+    Write-Host "  PASS  both scripts carry the same $lines-line sign-in block" -ForegroundColor Green
+}
+
+# Every Entra mode the help offers has to be a mode the connection builder actually knows, or the
+# first time anybody uses it they get a connection string with no Authentication keyword in it and
+# a refusal from the server that says nothing useful.
+$save = [IO.File]::ReadAllText((Join-Path (Split-Path $PSScriptRoot -Parent) 'Tools\Save-HealthCheckReport.ps1'))
+$offered = @([regex]::Matches($save, "'(Entra\w+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$handled = @([regex]::Matches($save, "'(Entra\w+)'\s*\{\s*'Active Directory") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$orphans = @($offered | Where-Object { $_ -notin $handled })
+if ($orphans.Count) {
+    $fail = $true
+    Write-Host "  FAIL  offered but not translated to an Authentication keyword: $($orphans -join ', ')" -ForegroundColor Red
+} else {
+    Write-Host "  PASS  all $($handled.Count) Entra modes map to a real Authentication keyword" -ForegroundColor Green
+}
+
 Write-Host ''
 if ($fail) { Write-Host '  FAILED' -ForegroundColor Red; exit 1 }
 Write-Host '  PASSED' -ForegroundColor Green

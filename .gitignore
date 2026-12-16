@@ -1,6 +1,8 @@
 # Local output and client-specific lists
 servers.txt
 MolehillReports/
+AzureSqlReports/
+DatabaseReviews/
 *.log
 # Downloaded patch reference data - except the copy under Client\, which is published on purpose
 # and refreshed weekly by .github/workflows/refresh-patch-reference.yml, so that a site which

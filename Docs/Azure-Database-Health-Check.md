@@ -36,6 +36,34 @@ and without it the two checks that find code referring to objects that no longer
 If you would rather not grant it, the review still works and says in grid 4 that those two checks
 were skipped.
 
+### Entra ID, which is what most of you will want
+
+The account above can be a SQL login, but on Azure SQL Database it is more usually an Entra ID
+(formerly Azure AD) account, and if your tenant requires MFA then it has to be:
+
+```sql
+CREATE USER [review@yourtenant.com] FROM EXTERNAL PROVIDER;
+```
+
+then the same three grants. Either a named guest account for us, or a group you put us in, works.
+A group is easier to take away afterwards, and it shows in your own access reviews.
+
+We connect with `-Authentication EntraInteractive`, which opens a browser and signs in through
+your tenant's normal sign-in, **multi-factor authentication included**. Nothing is stored, nothing
+is cached beyond the token's own lifetime, and the sign-in is yours to see in your sign-in logs
+like any other. There is no need to hand us a password, and we would rather you did not.
+
+The other modes exist for the cases where interactive sign-in is not what you want:
+
+| Mode | What it is for |
+|---|---|
+| `EntraInteractive` | A browser prompt, MFA and all. The normal one |
+| `EntraIntegrated` | The Entra identity the machine already holds, where the machine is joined to your tenant. No prompt |
+| `EntraManagedIdentity` | The managed identity of a VM or container, if the review is run from inside your own Azure estate |
+| `EntraDefault` | Whatever the Azure identity chain finds, for an environment that is already set up |
+| `EntraPassword` | An Entra account and password, which cannot satisfy MFA and so is a last resort |
+| `Sql` / `Token` | A SQL login, or a token you issue us yourself |
+
 ### What each grant actually buys
 
 Not taken from documentation. Measured, by building a login with nothing at all and granting one
@@ -302,6 +330,23 @@ flaw Moden objects to.
 | `VIEW DEFINITION` | Most of it. Indexes, columns, constraints and code all become invisible. At that point the review is not worth buying, and we would say so rather than deliver a thin report |
 | `VIEW DATABASE STATE` | Everything that depends on measurement: index usage, page splits, fragmentation, statistics freshness, Query Store. The design findings survive |
 | `SELECT` (sampling mode) | Only the three findings that prove a column is the wrong size. Everything else is unaffected, and this is the default position anyway |
+
+## What the review is run from
+
+A laptop or jump box with PowerShell and the `SqlServer` module:
+
+```
+Install-Module SqlServer -Scope CurrentUser
+```
+
+That module is what supplies `Microsoft.Data.SqlClient`, and every Entra mode needs it. The
+client in the box, `System.Data.SqlClient`, cannot do Entra at all: on .NET it has no interactive
+mode, and on .NET Framework the integrated and password modes go through ADAL, which Microsoft
+retired. So there is nothing to fall back on, and the scripts say so plainly rather than failing
+later with something unreadable. Modules are per PowerShell edition, so it has to be installed in
+the one the script is actually run in.
+
+Nothing is installed on your side, in Azure or otherwise.
 
 ## Summary for a change record
 
