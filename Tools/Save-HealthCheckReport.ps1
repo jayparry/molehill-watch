@@ -127,6 +127,12 @@
 
 .EXAMPLE
     .\Save-HealthCheckReport.ps1 -Server localhost -Database MolehillAdmin -RunAnyway -Open
+
+.EXAMPLE
+    # What will the report look like in March, once some of what has been parked comes back?
+    # Needs the acknowledgement table: see Client\Install-ReviewAcknowledgements.sql.
+    .\Save-HealthCheckReport.ps1 -Server contoso.database.windows.net -Database Orders `
+        -Authentication EntraInteractive -Set @{ AsAtDate = '2027-03-01' }
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
@@ -161,7 +167,7 @@ $sql = [IO.File]::ReadAllText($path)
 # The settings are read out of the script rather than listed here. The alternative is a copy of
 # the list in this file, and a copy goes stale the first time a setting is added: you find out
 # when -Set tells somebody a real setting does not exist, which is what it used to do.
-$SettingType = 'bit|tinyint|smallint|int|bigint|decimal\s*\([^)]*\)|n?varchar\s*\((?:max|\d+)\)|n?char\s*\(\d+\)'
+$SettingType = 'bit|tinyint|smallint|int|bigint|decimal\s*\([^)]*\)|date|n?varchar\s*\((?:max|\d+)\)|n?char\s*\(\d+\)'
 
 function Get-ReviewSetting {
     param([string] $Text)
@@ -195,9 +201,23 @@ function Set-ReviewSetting {
                'Run with -ListSettings to see them with their types, defaults and what they do.')
     }
     $type = $m.Groups['type'].Value
-    if ($Value -is [bool]) { $Value = if ($Value) { 1 } else { 0 } }
+    if ($Value -is [bool])     { $Value = if ($Value) { 1 } else { 0 } }
+    if ($Value -is [datetime]) { $Value = $Value.ToString('yyyy-MM-dd') }
     $v = [string]$Value
-    if ($type -match '^(bit|tinyint|smallint|int|bigint|decimal)') {
+    if ($type -eq 'date') {
+        # ISO only, deliberately. '03/02/2027' is two different days either side of the Atlantic,
+        # and this is a date somebody reads back in six months to work out why a finding
+        # reappeared when it did.
+        if ($v -eq '' -or $v -eq 'NULL') { $literal = 'NULL' }
+        else {
+            $d = [datetime]::MinValue
+            $ok = [datetime]::TryParseExact($v, 'yyyy-MM-dd',
+                      [Globalization.CultureInfo]::InvariantCulture, 'None', [ref] $d)
+            if (-not $ok) { throw "@$Name is a date, so it takes yyyy-MM-dd, or `$null. Got '$v'." }
+            $literal = "'" + $d.ToString('yyyy-MM-dd') + "'"
+        }
+    }
+    elseif ($type -match '^(bit|tinyint|smallint|int|bigint|decimal)') {
         if ($v -notmatch '^-?\d+(\.\d+)?$') { throw "@$Name is $type, so it takes a number. Got '$v'." }
         if ($type -eq 'bit' -and $v -notin @('0', '1')) { throw "@$Name is a bit, so it takes 0 or 1, or `$true or `$false. Got '$v'." }
         $literal = $v
@@ -377,10 +397,17 @@ if ($ds.Tables.Count -eq 0) {
     $messages | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
     throw 'The review returned nothing. If this is not an Azure SQL database, pass -RunAnyway.'
 }
-if ($ds.Tables.Count -lt 6) { throw "Expected six result sets and got $($ds.Tables.Count). @HtmlReport may be off." }
+# Found by the column it carries, not by its position. The review has grown a result set twice
+# now, and an index hardcoded here is a silent break every time it does.
+$reportTable = $ds.Tables | Where-Object { $_.Columns.Contains('HTML report') } | Select-Object -First 1
+if (-not $reportTable) {
+    throw ("The review returned $($ds.Tables.Count) result set(s) and none of them is the HTML " +
+           'report. @HtmlReport is probably set to 0 in the review script.')
+}
+if ($reportTable.Rows.Count -ne 1) { throw "The HTML report grid has $($reportTable.Rows.Count) rows and should have exactly one." }
 
 $header = $ds.Tables[0].Rows[0]
-$report = $ds.Tables[5].Rows[0]
+$report = $reportTable.Rows[0]
 if ($report['HTML report'] -is [DBNull]) {
     throw ('The review ran but produced no report. The findings themselves are in the result ' +
            'grids, so this is a fault in the report builder rather than in the database. Run the ' +
@@ -401,6 +428,9 @@ Write-Host ("  {0,-22} {1}" -f 'Database', $header['Database'])
 Write-Host ("  {0,-22} {1} ({2})" -f 'Score', $header['Score out of 100'], $header['Band'])
 Write-Host ("  {0,-22} {1}" -f 'Findings', $header['Findings'])
 Write-Host ("  {0,-22} {1}" -f 'Checks not run', $header['Checks not run'])
+if ($header.Table.Columns.Contains('Parked')) {
+    Write-Host ("  {0,-22} {1}" -f 'Parked', $header['Parked'])
+}
 Write-Host ("  {0,-22} {1}" -f 'Mode', $header['Mode'])
 Write-Host ("  {0,-22} {1}" -f 'House style', $Brand)
 Write-Host ("  {0,-22} {1} via {2}" -f 'Signed in', $mode, $script:SqlNs)

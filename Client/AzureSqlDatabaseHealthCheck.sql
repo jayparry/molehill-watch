@@ -24,10 +24,11 @@
      3  Findings            the report, worst first - this is the one to read
      4  Not checked         anything that could not be reviewed, and why
      5  Fix scripts         generated statements, to READ before running
-     6  HTML report         the whole thing as a document, to send to someone
+     6  Parked              findings already acknowledged, and when each returns
+     7  HTML report         the whole thing as a document, to send to someone
 
  GETTING THE HTML REPORT OUT OF SSMS
-   Grid 6 is one cell holding a complete HTML document. SSMS truncates a grid
+   Grid 7 is one cell holding a complete HTML document. SSMS truncates a grid
    cell at 65,535 characters by default, which a real report will exceed, so
    either raise it (Tools > Options > Query Results > SQL Server > Results to
    Grid > Maximum Characters Retrieved: 2000000, then open a NEW query window)
@@ -44,6 +45,17 @@
    attribution of any kind - no supplier name, no contact address, no
    company registration - because it was paid for and is theirs to re-run
    and to file.
+
+ FINDINGS YOU HAVE ALREADY DECIDED ABOUT
+   A review that tells you the same thing every month, after you have read it
+   and decided not to act yet, trains you to stop reading it. @AcknowledgementTable
+   points at an optional table in THIS database holding findings you have parked
+   until a date: "yes, we know, ask us again in February". A parked finding
+   leaves the main list and appears in its own grid with the date and the reason,
+   and comes back by itself when the date passes. It is still counted in the
+   score, so parking things cannot flatter the database.
+   Client\Install-ReviewAcknowledgements.sql creates the table. This script only
+   ever READS it, and reports everything as normal if it is missing or unreadable.
 
  WHAT IT NEEDS
    VIEW DATABASE STATE and VIEW DEFINITION in this database. That is all, and
@@ -108,9 +120,20 @@ DECLARE @ExcludeKnownTools bit = 1; -- recognise third-party kit by its own sign
                                     -- leave it alone: Ola Hallengren, the First Responder Kit,
                                     -- sp_WhoIsActive, EF migrations, replication, and so on. Each
                                     -- one found is named and counted in the not-checked grid.
+DECLARE @AcknowledgementTable nvarchar(256) = N'dbo.DatabaseReviewAcknowledgement';
+                                    -- optional; empty means do not look for one. A table in THIS
+                                    -- database naming findings already read, agreed with and
+                                    -- parked until a date. Parked findings leave the main grid,
+                                    -- get a grid of their own with the date and the reason, and
+                                    -- still count towards the score, so parking cannot flatter
+                                    -- the database. Client\Install-ReviewAcknowledgements.sql
+                                    -- creates it. This script only ever reads it.
+DECLARE @AsAtDate date = NULL;      -- NULL means today. A future date shows what the report will
+                                    -- say then, once some of what is parked has come back: what
+                                    -- will the February review look like.
 DECLARE @SpellingMinUses int = 5;   -- a token has to appear this often before the spelling check
                                     -- treats it as the established spelling to measure against
-DECLARE @HtmlReport bit = 1;        -- 1 adds a sixth result set holding a complete, self-contained
+DECLARE @HtmlReport bit = 1;        -- 1 adds a final result set holding a complete, self-contained
                                     -- HTML report: the thing you send a client. Save the cell as
                                     -- .html. See the note on SSMS truncation in the header.
 DECLARE @Brand varchar(20) = 'molehill';
@@ -294,8 +317,10 @@ CREATE TABLE #Finding (
     Evidence       nvarchar(max) NULL,
     Recommendation nvarchar(max) NULL,
     FixScript      nvarchar(max) NULL,
-    Impact         int           NULL       -- filled in by the scoring pass
-);
+    Impact         int           NULL,      -- filled in by the scoring pass
+    ParkedUntil    date          NULL,      -- both filled in by the acknowledgement pass. A
+    ParkedReason   nvarchar(400) NULL       -- finding is parked if ParkedReason is not NULL;
+);                                          -- a NULL ParkedUntil alongside it means indefinitely
 
 CREATE TABLE #NotChecked (
     -- Wide enough for the collector labels, not just the seven-character check codes. It was
@@ -445,6 +470,22 @@ BEGIN TRY
     WHERE o.is_ms_shipped = 0
       AND EXISTS (SELECT 1 FROM sys.objects sig WHERE sig.name = t.Signature)
       AND NOT EXISTS (SELECT 1 FROM #Excluded e WHERE e.object_id = o.object_id);
+
+    -- and this review's own furniture. Reporting on the table that records what you decided about
+    -- the report is the kind of thing that makes a tool look like it is not paying attention.
+    --
+    -- It has to LOOK like an acknowledgement table, not merely be the one @AcknowledgementTable
+    -- points at. Without the column test, a typo in that setting - naming a real application
+    -- table by mistake - silently took that table out of the review, and a table nobody is
+    -- reviewing is worse than a table reported on twice.
+    INSERT #Excluded (object_id, SchemaName, ObjectName, Reason)
+    SELECT o.object_id, s.name, o.name, N'is this review''s own acknowledgement table'
+    FROM sys.objects o
+    JOIN sys.schemas s ON s.schema_id = o.schema_id
+    WHERE o.object_id = OBJECT_ID(@AcknowledgementTable, N'U')
+      AND EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = o.object_id AND c.name = N'ObjectPattern')
+      AND EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = o.object_id AND c.name = N'ParkedUntil')
+      AND NOT EXISTS (SELECT 1 FROM #Excluded e WHERE e.object_id = o.object_id);
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason)
@@ -458,6 +499,76 @@ SELECT '(excluded)', CAST(COUNT(*) AS nvarchar(10)) + N' object(s) ' + e.Reason 
        N'. Examples: ' + LEFT(STRING_AGG(CAST(e.SchemaName + N'.' + e.ObjectName AS nvarchar(max)), N', '), 200)
 FROM #Excluded e
 GROUP BY e.Reason;
+
+-- ---------------------------------------------------------------------------------------------
+-- Findings somebody has already read and decided about.
+--
+-- This is the one place the script reads a table that is not a system view, and it is read-only
+-- like everything else here. Every way it can go wrong - no setting, no table, no permission,
+-- wrong columns - ends with an empty #Ack and a line in the not-checked grid. Failing OPEN is
+-- deliberate: the bad outcome of a missing acknowledgement list is a report that repeats itself,
+-- and the bad outcome of the opposite is a report that silently omits findings. Only one of those
+-- is dangerous.
+-- ---------------------------------------------------------------------------------------------
+CREATE TABLE #Ack (
+    CheckCode     varchar(12)   NOT NULL,
+    ObjectPattern nvarchar(520) NOT NULL,
+    ParkedUntil   date          NULL,
+    Reason        nvarchar(400) NOT NULL
+);
+
+DECLARE @AsAt date = ISNULL(@AsAtDate, CAST(SYSUTCDATETIME() AS date));
+DECLARE @AckState nvarchar(400) = N'No acknowledgement table is configured, so every finding is reported.';
+DECLARE @AckLoaded int = 0, @AckLive int = 0, @AckExpired int = 0;
+
+IF LTRIM(RTRIM(ISNULL(@AcknowledgementTable, N''))) <> N''
+BEGIN
+    BEGIN TRY
+        DECLARE @AckObj int = OBJECT_ID(@AcknowledgementTable, N'U');
+        IF @AckObj IS NULL
+            SET @AckState = N'No acknowledgement table at ' + @AcknowledgementTable +
+                            N', so every finding is reported. Client\Install-ReviewAcknowledgements.sql creates one.';
+        ELSE
+        BEGIN
+            -- The name is rebuilt from the catalog rather than pasted in from the setting, so
+            -- whatever @AcknowledgementTable contains, what runs is an object that exists.
+            DECLARE @AckSql nvarchar(max) =
+                N'SELECT CheckCode, ObjectPattern, ParkedUntil, Reason FROM ' +
+                QUOTENAME(OBJECT_SCHEMA_NAME(@AckObj)) + N'.' + QUOTENAME(OBJECT_NAME(@AckObj));
+            INSERT #Ack (CheckCode, ObjectPattern, ParkedUntil, Reason)
+            EXEC sys.sp_executesql @AckSql;
+
+            SELECT @AckLoaded = COUNT(*),
+                   @AckLive   = SUM(CASE WHEN ParkedUntil IS NULL OR ParkedUntil >= @AsAt THEN 1 ELSE 0 END),
+                   @AckExpired= SUM(CASE WHEN ParkedUntil IS NOT NULL AND ParkedUntil < @AsAt THEN 1 ELSE 0 END)
+            FROM #Ack;
+
+            SET @AckState = CAST(@AckLive AS nvarchar(10)) + N' acknowledgement(s) in force as at ' +
+                            CONVERT(nvarchar(10), @AsAt, 23) +
+                            CASE WHEN @AckExpired > 0
+                                 THEN N', and ' + CAST(@AckExpired AS nvarchar(10)) +
+                                      N' that have expired and are being reported again'
+                                 ELSE N'' END + N'.';
+
+            -- An acknowledgement naming a check code that does not exist is a typo that would
+            -- otherwise sit there for a year doing nothing at all. Say so.
+            IF EXISTS (SELECT 1 FROM #Ack a WHERE NOT EXISTS (SELECT 1 FROM #Check c WHERE c.CheckCode = a.CheckCode))
+                INSERT #NotChecked (CheckCode, Reason)
+                SELECT '(acknowledged)', N'The acknowledgement list names check code(s) this review does not have: ' +
+                       STRING_AGG(CAST(a.CheckCode AS nvarchar(max)), N', ') +
+                       N'. Those rows match nothing and park nothing. Check them for typos.'
+                FROM (SELECT DISTINCT a.CheckCode FROM #Ack a
+                      WHERE NOT EXISTS (SELECT 1 FROM #Check c WHERE c.CheckCode = a.CheckCode)) a;
+        END
+    END TRY
+    BEGIN CATCH
+        DELETE #Ack;
+        SET @AckState = N'The acknowledgement table could not be read, so EVERY finding is reported ' +
+                        N'below, including any that were parked: ' + ERROR_MESSAGE();
+    END CATCH
+END
+
+INSERT #NotChecked (CheckCode, Reason) VALUES ('(acknowledged)', @AckState);
 
 BEGIN TRY
     INSERT #Obj (object_id, SchemaName, TableName, FullName, [Rows], ReservedPages,
@@ -3069,6 +3180,30 @@ CROSS APPLY (SELECT Scale = CASE WHEN f.RowsForScale IS NULL THEN 1.0
                                  ELSE u.Unclamped END) s
 CROSS APPLY (SELECT Raw = CAST(c.BaseWeight AS float) * 10.0 * s.Scale) v;
 
+-- Findings somebody has already read and decided about. The pattern is matched against the object
+-- name WITHOUT the square brackets the report wraps the parts in, so an acknowledgement is written
+-- dbo.Order.DF\_\_Order\_\_% rather than [dbo].[Order].[DF__Order__%]. That is the same dialect as
+-- @ExcludePatterns, ESCAPE and all, rather than a second one to learn.
+--
+-- Matching on a pattern rather than the literal name is not a convenience. The names most worth
+-- parking are the ones NAM-007 exists to complain about - DF__Order__Quantity__0A9D95DB - and the
+-- generated part of those is a hash of object ids. It differs between environments and changes
+-- again the next time the constraint is recreated. An acknowledgement pinned to the literal name
+-- would stop matching after the next release and nobody would notice.
+UPDATE f
+SET ParkedUntil = x.ParkedUntil, ParkedReason = x.Reason
+FROM #Finding f
+CROSS APPLY (
+    SELECT TOP (1) a.ParkedUntil, a.Reason
+    FROM #Ack a
+    WHERE a.CheckCode = f.CheckCode
+      AND REPLACE(REPLACE(ISNULL(f.ObjectName, N'(whole database)'), N'[', N''), N']', N'')
+          LIKE a.ObjectPattern ESCAPE N'\'
+      AND (a.ParkedUntil IS NULL OR a.ParkedUntil >= @AsAt)
+    -- where two acknowledgements both match, the one that keeps it quiet longest wins
+    ORDER BY CASE WHEN a.ParkedUntil IS NULL THEN 0 ELSE 1 END, a.ParkedUntil DESC
+) x;
+
 -- The overall score decays rather than subtracting, and that is deliberate. Subtracting hits zero
 -- on any database with a few dozen real problems, and then it stops telling you anything: a
 -- database with forty findings and one with four hundred both score nothing, when the difference
@@ -3082,6 +3217,22 @@ DECLARE @Deduction decimal(10,2) = (
 );
 DECLARE @Score int = CAST(ROUND(100.0 * EXP(-CAST(@Deduction AS float) / 60.0), 0) AS int);
 IF @Score < 1 SET @Score = 1;
+
+-- A parked finding leaves the lists but NOT the score. If parking raised the score, the score
+-- would measure how much had been acknowledged rather than how the database is built, and a bad
+-- database could be made to look good without touching it. So the headline number counts
+-- everything found, and the number below is offered alongside it, clearly labelled, for anyone
+-- who wants to know what the work that is actually on the table would be worth.
+DECLARE @ParkedCount int = (SELECT COUNT(*) FROM #Finding WHERE ParkedReason IS NOT NULL);
+DECLARE @DeductionLive decimal(10,2) = (
+    SELECT ISNULL(SUM(CASE c.Class WHEN 'Action'  THEN f.Impact / 8.0
+                                   WHEN 'Warning' THEN f.Impact / 30.0
+                                   ELSE 0 END), 0)
+    FROM #Finding f JOIN #Check c ON c.CheckCode = f.CheckCode
+    WHERE f.ParkedReason IS NULL
+);
+DECLARE @ScoreIfParked int = CAST(ROUND(100.0 * EXP(-CAST(@DeductionLive AS float) / 60.0), 0) AS int);
+IF @ScoreIfParked < 1 SET @ScoreIfParked = 1;
 DECLARE @Band nvarchar(30) =
     CASE WHEN @Score >= 85 THEN N'Good'
          WHEN @Score >= 70 THEN N'Fair'
@@ -3117,7 +3268,11 @@ SELECT  [Health check]      = N'Azure SQL Database - database design review',
         [Score out of 100]  = @Score,
         [Band]              = @Band,
         [Deduction]         = @Deduction,
-        [Findings]          = (SELECT COUNT(*) FROM #Finding),
+        [Findings]          = (SELECT COUNT(*) FROM #Finding WHERE ParkedReason IS NULL),
+        [Parked]            = CASE WHEN @ParkedCount = 0 THEN N'none'
+                                   ELSE CAST(@ParkedCount AS nvarchar(10)) +
+                                        N' acknowledged, in grid 6 - still counted in the score above, ' +
+                                        N'which would be ' + CAST(@ScoreIfParked AS nvarchar(10)) + N' without them' END,
         [Checks not run]    = (SELECT COUNT(*) FROM #NotChecked),
         [Run at UTC]        = @StartedAt,
         [Seconds]           = CAST(DATEDIFF(millisecond, @StartedAt, SYSUTCDATETIME()) / 1000.0 AS decimal(8,2)),
@@ -3137,6 +3292,7 @@ SELECT  [Category]       = c.Category,
         [Total impact]   = SUM(f.Impact)
 FROM #Finding f
 JOIN #Check c ON c.CheckCode = f.CheckCode
+WHERE f.ParkedReason IS NULL
 GROUP BY c.Category
 ORDER BY [Total impact] DESC;
 
@@ -3156,6 +3312,7 @@ SELECT  [Impact]         = f.Impact,
 FROM #Finding f
 JOIN #Check c ON c.CheckCode = f.CheckCode
 WHERE (@IncludeInfo = 1 OR c.Class <> 'Info')
+  AND f.ParkedReason IS NULL
 ORDER BY f.Impact DESC,
          CASE c.Class WHEN 'Action' THEN 1 WHEN 'Warning' THEN 2 ELSE 3 END,
          f.CheckCode, f.ObjectName;
@@ -3180,9 +3337,31 @@ SELECT  [Impact]     = f.Impact,
         [Read this first] = N'Generated from metadata. Check it against the table, and the data, before you run it.'
 FROM #Finding f
 WHERE f.FixScript IS NOT NULL
+  AND f.ParkedReason IS NULL
 ORDER BY f.Impact DESC, f.CheckCode, f.ObjectName;
 
 -- ========================================================= RESULT SET 6 =====
+-- What was found, read, agreed with and put off until a date. These are NOT hidden: they are here,
+-- with the date they come back and the reason given, and they are still in the score above. A
+-- review that quietly dropped them would be worth less than one that repeats itself.
+
+SELECT  [Comes back]     = CASE WHEN f.ParkedUntil IS NULL THEN N'not until somebody removes the row'
+                                        ELSE CONVERT(nvarchar(10), f.ParkedUntil, 23) END,
+        [In]             = CASE WHEN f.ParkedUntil IS NULL THEN NULL
+                                ELSE DATEDIFF(day, @AsAt, f.ParkedUntil) END,
+        [Impact]         = f.Impact,
+        [Class]          = c.Class,
+        [Check]          = f.CheckCode,
+        [What]           = c.Title,
+        [Object]         = f.ObjectName,
+        [Reason given]   = f.ParkedReason,
+        [Detail]         = f.Detail
+FROM #Finding f
+JOIN #Check c ON c.CheckCode = f.CheckCode
+WHERE f.ParkedReason IS NOT NULL
+ORDER BY CASE WHEN f.ParkedUntil IS NULL THEN 1 ELSE 0 END, f.ParkedUntil, f.Impact DESC;
+
+-- ========================================================= RESULT SET 7 =====
 -- The same findings as a document rather than a grid: one self-contained HTML file with no
 -- external stylesheet, no script and no image, so it survives being e-mailed and opens anywhere.
 -- It deliberately matches Get-AzureSqlDatabaseReport.ps1, because a client who receives both
@@ -3212,7 +3391,8 @@ BEGIN
            REPLACE(REPLACE(REPLACE(f.FixScript,        N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;')
     FROM #Finding f
     JOIN #Check c ON c.CheckCode = f.CheckCode
-    WHERE (@IncludeInfo = 1 OR c.Class <> 'Info');
+    WHERE (@IncludeInfo = 1 OR c.Class <> 'Info')
+      AND f.ParkedReason IS NULL;
 
     DECLARE @Band3 varchar(10) = CASE WHEN @Score >= 85 THEN 'green' WHEN @Score >= 70 THEN 'amber' ELSE 'red' END;
     DECLARE @Actions int  = (SELECT COUNT(*) FROM #Enc WHERE Class = 'Action');
@@ -3385,7 +3565,13 @@ N'<!doctype html>
   + N'</div>
   <div class="rag rag-' + @Band3 + N'">' + CAST(@Score AS nvarchar(10)) + N' out of 100 &#8212; ' + @Band
   + N' &#183; ' + CAST(@Actions AS nvarchar(10)) + N' to act on, ' + CAST(@Warns AS nvarchar(10))
-  + N' warning(s), ' + CAST(@Infos AS nvarchar(10)) + N' for information</div>
+  + N' warning(s), ' + CAST(@Infos AS nvarchar(10)) + N' for information</div>'
+  + CASE WHEN @ParkedCount = 0 THEN N'' ELSE
+      N'
+  <div class="meta">' + CAST(@ParkedCount AS nvarchar(10)) +
+      N' further finding(s) acknowledged and parked, listed below. They are still counted in the ' +
+      N'score above; without them it would be ' + CAST(@ScoreIfParked AS nvarchar(10)) + N'.</div>'
+    END + N'
 </div>
 
 <h2>What was reviewed</h2>
@@ -3449,6 +3635,30 @@ trusted on its own evidence.</p>';
             WITHIN GROUP (ORDER BY e.Impact DESC, e.Class, e.CheckCode, e.ObjectName)
         FROM #Enc e
     ), N'<p>No findings.</p>');
+
+    IF @ParkedCount > 0
+    BEGIN
+        SET @H = @H + N'
+
+<h2>Known about, and parked</h2>
+<p class="note">These were found, read and acknowledged, with a date to look at them again. They are
+left out of the list above so it stays about what is outstanding, and they are kept here so that
+nothing quietly disappears. All of them are still counted in the score.</p>
+<table><tr><th>Comes back</th><th>Check</th><th>Object</th><th>Why it was parked</th></tr>';
+
+        SET @H = @H + ISNULL((
+            SELECT STRING_AGG(CAST(
+                N'<tr><td>' + CASE WHEN f.ParkedUntil IS NULL THEN N'no date set'
+                                        ELSE CONVERT(nvarchar(10), f.ParkedUntil, 23) END +
+                N'</td><td class="obj">' + f.CheckCode +
+                N'</td><td class="obj">' + ISNULL(REPLACE(REPLACE(REPLACE(f.ObjectName, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'(whole database)') +
+                N'</td><td>' + REPLACE(REPLACE(REPLACE(f.ParkedReason, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') +
+                N'</td></tr>' AS nvarchar(max)), N'')
+                WITHIN GROUP (ORDER BY CASE WHEN f.ParkedUntil IS NULL THEN 1 ELSE 0 END, f.ParkedUntil, f.CheckCode)
+            FROM #Finding f
+            WHERE f.ParkedReason IS NOT NULL
+        ), N'') + N'</table>';
+    END
 
     SET @H = @H + N'
 

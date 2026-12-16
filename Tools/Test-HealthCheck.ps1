@@ -186,7 +186,7 @@ if ($falseAlarms.Count) {
 # The not-checked grid holds two different things: a check that COULD not run, which is a
 # failure here, and an object deliberately left out, which is the exclusion feature working and
 # is reported in the same place so that it cannot hide.
-$couldNotRun = @($notRun | Where-Object { $_['Check'] -ne '(excluded)' })
+$couldNotRun = @($notRun | Where-Object { $_['Check'] -notin @('(excluded)', '(acknowledged)') })
 $excludedSay = @($notRun | Where-Object { $_['Check'] -eq '(excluded)' })
 if ($couldNotRun.Count) {
     $fail = $true
@@ -239,9 +239,10 @@ if ($abbrev.Count) {
 # and the only reason it was noticed is that the file was opened and looked at. These assertions
 # are cheaper than looking every time.
 # ---------------------------------------------------------------------------------------------
-if ($ds.Tables.Count -ge 6 -and $ds.Tables[5].Rows.Count -eq 1) {
-    $html = [string]$ds.Tables[5].Rows[0]['HTML report']
-    $said = [int]$ds.Tables[5].Rows[0]['Characters']
+$reportGrid = $ds.Tables | Where-Object { $_.Columns.Contains('HTML report') } | Select-Object -First 1
+if ($reportGrid -and $reportGrid.Rows.Count -eq 1) {
+    $html = [string]$reportGrid.Rows[0]['HTML report']
+    $said = [int]$reportGrid.Rows[0]['Characters']
     $problems = @()
     if (-not $html.StartsWith('<!doctype html>'))  { $problems += 'does not start with a doctype' }
     if (-not $html.TrimEnd().EndsWith('</html>'))  { $problems += 'does not end with </html>' }
@@ -317,7 +318,9 @@ function Get-ReviewHtml {
     $d = New-Object System.Data.DataSet
     try { [void](New-Object System.Data.SqlClient.SqlDataAdapter $m).Fill($d) } finally { $c.Close() }
     if ($d.Tables.Count -lt 6) { return $null }
-    return [string]$d.Tables[5].Rows[0]['HTML report']
+    $g = $d.Tables | Where-Object { $_.Columns.Contains('HTML report') } | Select-Object -First 1
+    if (-not $g -or $g.Rows.Count -ne 1) { return $null }
+    return [string]$g.Rows[0]['HTML report']
 }
 
 $plain = Get-ReviewHtml 'molehill'
@@ -512,6 +515,151 @@ if ($setProblems.Count) {
     $setProblems | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
 } else {
     Write-Host '  PASS  -Set reaches every setting, quotes strings, and refuses the rest by name' -ForegroundColor Green
+}
+
+# ---------------------------------------------------------------------------------------------
+# Acknowledgements. A finding somebody has read, agreed with and parked until a date leaves the
+# main list and appears in a list of its own.
+#
+# The assertion that matters most here is not that parking hides things - it is that parking does
+# NOT move the score. If it did, the number at the top of the report would measure how much had
+# been acknowledged rather than how the database is built, and anybody could make a bad database
+# look good without touching it. @Deduction is compared rather than the score itself because the
+# fixture scores 2 either way: it is already at the floor, so the score alone would pass this test
+# without proving anything.
+#
+# The table is created and dropped inside this pass, so the fixture is left as it was found.
+# ---------------------------------------------------------------------------------------------
+$ackProblems = @()
+$ackSqlPath  = Join-Path (Split-Path $healthPath) 'Install-ReviewAcknowledgements.sql'
+
+function Invoke-Fixture {
+    param([string] $CommandText)
+    $c = New-Object System.Data.SqlClient.SqlConnection $cs
+    $c.Open()
+    try {
+        foreach ($batch in ($CommandText -split '(?im)^\s*GO\s*$')) {
+            if ($batch.Trim() -eq '') { continue }
+            $m = $c.CreateCommand(); $m.CommandText = $batch; $m.CommandTimeout = 300
+            [void]$m.ExecuteNonQuery()
+        }
+    } finally { $c.Close() }
+}
+
+function Get-ReviewGrids {
+    param([hashtable] $Settings = @{})
+    $t = [IO.File]::ReadAllText($healthPath) -replace '(?m)^(DECLARE @RunAnyway bit = )0;', '${1}1;'
+    foreach ($k in $Settings.Keys) {
+        $t = $t -replace ('(?m)^(DECLARE @' + [regex]::Escape($k) + '\s+[^=]+= )[^;]+;'), ('${1}' + $Settings[$k] + ';')
+    }
+    $c = New-Object System.Data.SqlClient.SqlConnection $cs
+    $c.Open(); $m = $c.CreateCommand(); $m.CommandText = $t; $m.CommandTimeout = 900
+    $d = New-Object System.Data.DataSet
+    try { [void](New-Object System.Data.SqlClient.SqlDataAdapter $m).Fill($d) } finally { $c.Close() }
+    return $d
+}
+
+if (-not (Test-Path $ackSqlPath)) {
+    $ackProblems += "Install-ReviewAcknowledgements.sql is missing from $(Split-Path $healthPath)"
+} else {
+    try {
+        Invoke-Fixture 'IF OBJECT_ID(''dbo.DatabaseReviewAcknowledgement'', ''U'') IS NOT NULL DROP TABLE dbo.DatabaseReviewAcknowledgement;'
+        $before = Get-ReviewGrids
+
+        # Installing it twice must be safe, because somebody will.
+        Invoke-Fixture ([IO.File]::ReadAllText($ackSqlPath))
+        Invoke-Fixture ([IO.File]::ReadAllText($ackSqlPath))
+
+        # One parked on a pattern over a GENERATED constraint name, which is the case the whole
+        # pattern-matching design exists for: the literal name carries a hash of object ids and
+        # changes between environments and across releases.
+        # One expired, which must still be reported. One naming a check that does not exist.
+        Invoke-Fixture @'
+INSERT dbo.DatabaseReviewAcknowledgement (CheckCode, ObjectPattern, ParkedUntil, Reason) VALUES
+ ('NAM-007', N'dbo.Order.DF\_\_Order\_\_Quantity\_\_%', '2099-02-15', N'Known. Bigger fish to fry.'),
+ ('TYP-003', N'%',                                     NULL,         N'House standard. Settled.'),
+ ('OLD-001', N'dbo.Customers\_bak\_%',                 '2000-01-01', N'Expired on purpose.'),
+ ('ZZZ-999', N'%',                                     '2099-01-01', N'A check code that does not exist.');
+'@
+        $after = Get-ReviewGrids
+
+        if ($after.Tables.Count -ne 7) { $ackProblems += "expected seven result sets with a parked grid, got $($after.Tables.Count)" }
+        else {
+            $wasFindings = @($before.Tables[2] | ForEach-Object { "$($_['Check'])|$($_['Object'])" })
+            $nowFindings = @($after.Tables[2]  | ForEach-Object { "$($_['Check'])|$($_['Object'])" })
+            $parked      = @($after.Tables[5]  | ForEach-Object { "$($_['Check'])|$($_['Object'])" })
+
+            # the generated-name finding was parked, by pattern, hash and all
+            $nam = @($wasFindings | Where-Object { $_ -like 'NAM-007|*DF__Order__Quantity__*' })
+            if (-not $nam)                                 { $ackProblems += 'the fixture no longer produces the NAM-007 finding this pass is built on' }
+            elseif ($nowFindings -contains $nam[0])        { $ackProblems += 'a parked finding is still in the main findings grid' }
+            elseif ($parked -notcontains $nam[0])          { $ackProblems += 'a parked finding is in neither the findings grid nor the parked grid, so it vanished' }
+
+            # the expired one is NOT parked
+            if (-not (@($nowFindings | Where-Object { $_ -like 'OLD-001|*Customers_bak*' }))) {
+                $ackProblems += 'an acknowledgement whose date has passed is still suppressing its finding'
+            }
+
+            # THE one that matters: the score did not move
+            if ([decimal]$before.Tables[0].Rows[0]['Deduction'] -ne [decimal]$after.Tables[0].Rows[0]['Deduction']) {
+                $ackProblems += ('parking findings changed the deduction from ' +
+                                 "$($before.Tables[0].Rows[0]['Deduction']) to $($after.Tables[0].Rows[0]['Deduction']), " +
+                                 'so the score can be improved without touching the database')
+            }
+            if ([int]$before.Tables[0].Rows[0]['Score out of 100'] -ne [int]$after.Tables[0].Rows[0]['Score out of 100']) {
+                $ackProblems += 'parking findings changed the headline score'
+            }
+
+            # nothing parked is counted twice, and the header says what happened
+            $both = @($parked | Where-Object { $nowFindings -contains $_ })
+            if ($both.Count)                                { $ackProblems += "$($both.Count) finding(s) appear in both the findings grid and the parked grid" }
+            if ([string]$after.Tables[0].Rows[0]['Parked'] -notmatch '\d+ acknowledged') { $ackProblems += 'the header does not say how many findings are parked' }
+
+            # the review does not report on its own furniture
+            if (@($nowFindings | Where-Object { $_ -like '*DatabaseReviewAcknowledgement*' })) {
+                $ackProblems += 'the review reported findings against its own acknowledgement table'
+            }
+
+            # a typo'd check code is called out rather than sitting there doing nothing
+            $notRunText = ($after.Tables[3] | ForEach-Object { [string]$_['Why it could not be checked'] }) -join ' '
+            if ($notRunText -notmatch 'ZZZ-999')            { $ackProblems += 'an acknowledgement naming a check code that does not exist was not reported' }
+            if ($notRunText -notmatch 'acknowledgement\(s\) in force') { $ackProblems += 'the report does not say how many acknowledgements were in force' }
+
+            # the report carries the parked section, with the reason, and no truncated date text
+            $ackHtml = [string]($after.Tables | Where-Object { $_.Columns.Contains('HTML report') }).Rows[0]['HTML report']
+            if ($ackHtml -notmatch 'Known about, and parked')  { $ackProblems += 'the written report has no parked section' }
+            if ($ackHtml -notmatch 'Bigger fish to fry')       { $ackProblems += 'the written report does not give the reason a finding was parked' }
+            if ($ackHtml -match 'no date se<')                 { $ackProblems += 'the parked date fallback is truncated - ISNULL took the type of its first argument again' }
+            if ($ackHtml -notmatch 'no date set')              { $ackProblems += 'an indefinite park is not labelled as having no date' }
+
+            # and asking what it will look like after the date brings the finding back
+            $future = Get-ReviewGrids @{ AsAtDate = "'2099-03-01'" }
+            $futureFindings = @($future.Tables[2] | ForEach-Object { "$($_['Check'])|$($_['Object'])" })
+            if ($nam -and $futureFindings -notcontains $nam[0]) {
+                $ackProblems += 'a parked finding did not come back when @AsAtDate passed its date'
+            }
+        }
+
+        # fails open: unreadable means report everything, never report nothing
+        $broken = Get-ReviewGrids @{ AcknowledgementTable = "N'dbo.Order'" }
+        $brokenText = ($broken.Tables[3] | ForEach-Object { [string]$_['Why it could not be checked'] }) -join ' '
+        if ($brokenText -notmatch 'could not be read')    { $ackProblems += 'an unreadable acknowledgement table was not reported' }
+        if ($broken.Tables[2].Rows.Count -lt $after.Tables[2].Rows.Count) {
+            $ackProblems += 'an unreadable acknowledgement table suppressed findings, which is the one thing it must never do'
+        }
+    }
+    catch { $ackProblems += "the acknowledgement pass threw: $($_.Exception.Message)" }
+    finally {
+        try { Invoke-Fixture 'IF OBJECT_ID(''dbo.DatabaseReviewAcknowledgement'', ''U'') IS NOT NULL DROP TABLE dbo.DatabaseReviewAcknowledgement;' } catch { }
+    }
+}
+
+if ($ackProblems.Count) {
+    $fail = $true
+    Write-Host '  FAIL  acknowledged findings are not handled properly:' -ForegroundColor Red
+    $ackProblems | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
+} else {
+    Write-Host '  PASS  parked findings leave the list, keep their score, and come back on their date' -ForegroundColor Green
 }
 
 Write-Host ''

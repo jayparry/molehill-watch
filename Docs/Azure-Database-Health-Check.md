@@ -141,6 +141,69 @@ with examples. An exclusion that hides itself is indistinguishable from a databa
 wrong, which is the one thing this report must never be. If you disagree with something being
 excluded, you can see that it was.
 
+## Findings you have already decided about
+
+A review that tells you the same thing every month, after you have read it and decided not to act
+yet, trains you to stop reading it. That is a worse failure than missing something.
+
+So findings can be **parked**: acknowledged, with a reason and a date, after which they come back
+by themselves.
+
+> Yes, that default constraint has a generated name. We know. There are bigger fish to fry.
+> Don't tell me again until 15 February 2027.
+
+`Client\Install-ReviewAcknowledgements.sql` creates one small table,
+`dbo.DatabaseReviewAcknowledgement`, in your database. That is the only object this product ever
+creates, it is optional, and the review itself still writes nothing: it reads the table and
+nothing more. Creating it needs `CREATE TABLE` once; after that, running the review needs `SELECT`
+on it and parking a finding needs `INSERT`.
+
+Each row is a check code, a pattern for the object, a date and a reason:
+
+```sql
+INSERT dbo.DatabaseReviewAcknowledgement (CheckCode, ObjectPattern, ParkedUntil, Reason)
+VALUES ('NAM-007', N'dbo.Order.DF\_\_Order\_\_Quantity\_\_%', '2027-02-15',
+        N'Known. Generated constraint name. Bigger fish to fry this quarter.');
+```
+
+**The object is matched as a pattern, and that is not a convenience.** The names most worth parking
+are exactly the ones `NAM-007` exists to complain about - `DF__Order__Quantity__0A9D95DB` - and the
+generated part of those is a hash of object ids. It is different in every database the schema is
+deployed to, and it changes again the next time the constraint is dropped and recreated. An
+acknowledgement pinned to the literal name would stop matching after your next release and nobody
+would notice. Pattern the stable part and let the hash go.
+
+Patterns are matched against `schema.object` (and `.column` or `.index` where the finding names
+one) **without** the square brackets the report puts round the parts, using the same `LIKE` dialect
+and the same `ESCAPE '\'` as `@ExcludePatterns`. `%` on its own parks a whole check.
+
+Four things are true of a parked finding, and all four are deliberate:
+
+- **It does not disappear.** It leaves the findings list so that list stays about what is
+  outstanding, and it appears in grid 6 and in its own section of the written report, with the date
+  and the reason you gave. A review that quietly dropped things would be worth less than one that
+  repeats itself
+- **It still counts in the score.** The headline number is the score of the database, not the score
+  of the database minus the parts you have agreed to ignore. If parking raised the score, the score
+  would measure how much had been acknowledged rather than how the database is built. The report
+  also shows what the score would be without them, clearly labelled, because that is a fair
+  question to ask
+- **It comes back on its date**, with no action from anybody. A row with no date is parked
+  indefinitely and is reported as having no date, so it cannot be mistaken for a dated one
+- **A reason is required.** In six months an acknowledgement with no reason is indistinguishable
+  from somebody having quietly turned a check off
+
+`@AsAtDate` answers "what will the February review look like" without waiting for February.
+
+If the table is missing, unreadable, or not there at all, **every finding is reported** and the
+report says in the not-checked grid which of those happened. It never fails the other way. An
+acknowledgement naming a check code that does not exist is called out by name rather than sitting
+in the table for a year doing nothing.
+
+This is a different decision from `@ExcludeSchemas` and `@ExcludePatterns` above, and it is
+reported differently. Excluding says *do not look at this object*. Parking says *you looked, you
+were right, and we will deal with it in April*.
+
 ## Spelling, and what the check will not do
 
 Two of the naming checks look at how words in object names are spelt, and both are written to be
@@ -168,14 +231,16 @@ how the name came to be that way, and the report does not speculate about it.
 
 ## What you get back
 
-Six grids, in this order.
+Seven grids, in this order.
 
 1. **Run header** - what was reviewed, in which mode, how long it took, and a score out of 100
 2. **Category summary** - where the problems are concentrated
 3. **Findings** - the report, ordered by measured impact. This is the one to read
 4. **Not checked** - every check that could not run, and why
 5. **Fix scripts** - generated statements, to read before running
-6. **The written report** - the same findings as a document rather than a grid: one self-contained
+6. **Parked** - findings you have already acknowledged, with the date each one comes back. Empty
+   unless you are using the acknowledgement list described below
+7. **The written report** - the same findings as a document rather than a grid: one self-contained
    HTML file with no stylesheet, no script and no image, so it survives being e-mailed and opens
    anywhere. This is the thing that gets sent on. It can be turned off with `@HtmlReport = 0`
 
