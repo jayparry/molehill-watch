@@ -126,13 +126,21 @@ how the name came to be that way, and the report does not speculate about it.
 
 ## What you get back
 
-Five grids, in this order.
+Six grids, in this order.
 
 1. **Run header** - what was reviewed, in which mode, how long it took, and a score out of 100
 2. **Category summary** - where the problems are concentrated
 3. **Findings** - the report, ordered by measured impact. This is the one to read
 4. **Not checked** - every check that could not run, and why
 5. **Fix scripts** - generated statements, to read before running
+6. **The written report** - the same findings as a document rather than a grid: one self-contained
+   HTML file with no stylesheet, no script and no image, so it survives being e-mailed and opens
+   anywhere. This is the thing that gets sent on. It can be turned off with `@HtmlReport = 0`
+
+A 200 KB report does not come out of SSMS by hand, because SSMS cuts a grid cell at 65,535
+characters by default and the file then looks complete until somebody scrolls to the bottom.
+`Tools\Save-HealthCheckReport.ps1` runs the same script and writes the file, and refuses to save
+one whose length does not match the length the script says it should be.
 
 Each finding carries three things that are deliberately kept apart:
 
@@ -146,6 +154,26 @@ Each finding carries three things that are deliberately kept apart:
 
 Grid 4 matters more than it looks. A short report is not the same as a clean database, and that
 grid is how the difference is visible.
+
+### The house style
+
+The written report comes in two dresses, chosen with `@Brand`:
+
+| `@Brand` | What it looks like |
+|---|---|
+| `molehill` (default) | The Molehill Data Services look, matching every other document you get from us |
+| `landc` | The L&C house style, for a review that is going to live in your own documentation |
+
+What changes is the palette, the type and the heading. What does not change is anything that
+carries meaning: the same findings, in the same order, with the same wording, the same caveats and
+the same scores. The test suite asserts exactly that, by running both and comparing the document
+between the heading and the footer byte for byte. A brand that could quietly alter a finding would
+be a liability rather than a feature.
+
+Either way the report says on its face that Molehill Data Services prepared it, and carries the
+company registration in the footer. The `landc` version is headed **prepared for L&C by Molehill
+Data Services**. It sets the mark in type from L&C's own published colours rather than embedding a
+logo, and fetches nothing from anybody's servers: the file stays self-contained.
 
 ## The optional data sampling mode
 

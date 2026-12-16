@@ -29,6 +29,11 @@
 .PARAMETER AccessToken
     A token for https://database.windows.net/, if you already have one.
 
+.PARAMETER Brand
+    Which house style the report is dressed in: 'molehill' (default) or 'landc'. It changes the
+    palette, the type and the heading. The findings, the wording and the attribution are the same
+    in both, and either way the report says on its face that Molehill prepared it.
+
 .PARAMETER SampleData
     Also read application data, to prove which columns are far wider than anything stored in them.
     Needs SELECT. Off unless asked for, and the report says so on its face when it is used.
@@ -46,6 +51,7 @@ param(
     [pscredential] $SqlCredential,
     [string] $AccessToken,
     [string] $OutputFolder = (Join-Path (Get-Location).Path 'DatabaseReviews'),
+    [ValidateSet('molehill', 'landc')] [string] $Brand = 'molehill',
     [switch] $SampleData,
     [switch] $RunAnyway,          # testing only: the script refuses to run off Azure without it
     [switch] $Open,
@@ -62,6 +68,11 @@ if (-not (Test-Path $path)) { throw "Cannot find the review script at $path" }
 $sql = [IO.File]::ReadAllText($path)
 if ($RunAnyway)  { $sql = $sql -replace '(?m)^(DECLARE @RunAnyway bit = )0;',  '${1}1;' }
 if ($SampleData) { $sql = $sql -replace '(?m)^(DECLARE @SampleData bit = )0;', '${1}1;' }
+if ($Brand -ne 'molehill') {
+    $p = "(?m)^(DECLARE @Brand varchar\(20\) = )'molehill';"
+    if ($sql -notmatch $p) { throw 'Cannot find the @Brand setting in the review script.' }
+    $sql = $sql -replace $p, ('${1}' + "'$Brand';")
+}
 foreach ($k in $Set.Keys) {
     $p = '(?m)^(DECLARE @' + [regex]::Escape($k) + ' (?:bit|bigint|int) = )[^;]+;'
     if ($sql -notmatch $p) { throw "No setting called @$k in the review script." }
@@ -117,6 +128,7 @@ Write-Host ("  {0,-22} {1} ({2})" -f 'Score', $header['Score out of 100'], $head
 Write-Host ("  {0,-22} {1}" -f 'Findings', $header['Findings'])
 Write-Host ("  {0,-22} {1}" -f 'Checks not run', $header['Checks not run'])
 Write-Host ("  {0,-22} {1}" -f 'Mode', $header['Mode'])
+Write-Host ("  {0,-22} {1}" -f 'House style', $Brand)
 Write-Host ("  {0,-22} {1:N1}s" -f 'Took', $sw.Elapsed.TotalSeconds)
 Write-Host ''
 Write-Host ("  Report written: {0}" -f $file) -ForegroundColor Green

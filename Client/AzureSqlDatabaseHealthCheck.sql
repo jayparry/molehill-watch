@@ -35,6 +35,14 @@
    file for you. The grid itself always shows the length, so you can tell at a
    glance whether what you copied is the whole thing.
 
+ WHICH HOUSE STYLE THE REPORT IS DRESSED IN
+   @Brand picks one. 'molehill' is the default and matches every other
+   document a client gets from us. 'landc' is the L&C house style, for a
+   review that is going to live in their own documentation. It changes the
+   palette, the type and the heading and NOTHING ELSE: same findings, same
+   order, same wording, same scores, and either way the report says on its
+   face that Molehill prepared it.
+
  WHAT IT NEEDS
    VIEW DATABASE STATE and VIEW DEFINITION in this database. That is all, and
    it is what Docs\Health-Check-Permissions.md already asks for on Azure.
@@ -103,6 +111,14 @@ DECLARE @SpellingMinUses int = 5;   -- a token has to appear this often before t
 DECLARE @HtmlReport bit = 1;        -- 1 adds a sixth result set holding a complete, self-contained
                                     -- HTML report: the thing you send a client. Save the cell as
                                     -- .html. See the note on SSMS truncation in the header.
+DECLARE @Brand varchar(20) = 'molehill';
+                                    -- which house style the HTML report is dressed in. 'molehill'
+                                    -- is the Molehill Data Services look and matches every other
+                                    -- document the client gets from us. 'landc' is the L&C house
+                                    -- style, for a review delivered into their own documentation.
+                                    -- It changes the palette, the type and the heading only: the
+                                    -- findings, the wording and the attribution are identical, and
+                                    -- every version says on its face who prepared it.
 DECLARE @RunAnyway bit = 0;         -- TESTING ONLY. 1 runs this on a non-Azure instance. The
                                     -- Azure-specific checks are then skipped, not guessed.
 
@@ -125,6 +141,14 @@ BEGIN
     PRINT N'  than one that stops. Set @RunAnyway = 1 to override for testing.';
     PRINT N'';
     RETURN;
+END
+
+IF @Brand NOT IN ('molehill', 'landc')
+BEGIN
+    -- Not worth abandoning a review over, and silently ignoring it is worse than saying so.
+    PRINT N'  @Brand was ''' + @Brand + N''', which is not a house style this script knows.';
+    PRINT N'  Falling back to ''molehill''. The known styles are ''molehill'' and ''landc''.';
+    SET @Brand = 'molehill';
 END
 
 IF DB_NAME() IN (N'master', N'tempdb', N'model', N'msdb')
@@ -3197,46 +3221,152 @@ BEGIN
     -- the first block as one big literal cut the document off mid-word at exactly 4,000
     -- characters and then appended the rest after the stump. Appending to a max variable makes
     -- every expression max, because one operand already is.
+
+    -- ------------------------------------------------------------------ the house style ----
+    -- The document is written once and the palette is swapped in, so a second brand is a list of
+    -- colours rather than a second copy of the report. Everything that carries meaning - the
+    -- findings, their wording, their order, the caveats and who prepared it - is the same in both.
+    --
+    -- The L&C values are their own published design tokens, read off www.landc.co.uk: plum
+    -- #570554, fuschia #FF0096, putty #F5F2EB, black #191919, lavender grey #E8E8F7, forest
+    -- #3B5249 and their error red #C62A15, with Poppins for body text. Three are derived rather
+    -- than published, because the site has no token for them: the two muted greys and the amber,
+    -- which has no equivalent at all in a palette with no warning state. Youth is their heading
+    -- face and is licensed, so it is asked for first and falls back to Poppins, which is not.
+    --
+    -- No logo is embedded and nothing is fetched from their servers. The mark is set in type, and
+    -- the report says it was prepared FOR L&C BY Molehill in both the heading and the footer: this
+    -- is our review in their house style, not a document pretending to be theirs.
+    DECLARE @cPaper     varchar(30), @cInk       varchar(30), @cOnInk   varchar(30),
+            @cTag       varchar(30), @cHeroMuted varchar(30), @cAccent  varchar(30),
+            @cOnAccent  varchar(30), @cCard      varchar(30), @cRule    varchar(30),
+            @cText      varchar(30), @cMuted     varchar(30), @cDim     varchar(30),
+            @cPreBg     varchar(30), @cRed       varchar(30), @cOnRed   varchar(30),
+            @cAmber     varchar(30), @cOnAmber   varchar(30), @cGreen   varchar(30),
+            @cOnGreen   varchar(30), @cRad       varchar(10), @cRadSm   varchar(10),
+            @cFont      nvarchar(120), @cHeadFont nvarchar(120);
+    DECLARE @BrandName nvarchar(200), @BrandTag nvarchar(400), @FootLead nvarchar(400),
+            @FileLead  nvarchar(60);
+
+    IF @Brand = 'landc'
+    BEGIN
+        SELECT @cPaper = '#F5F2EB', @cInk    = '#570554', @cOnInk    = '#FFFFFF',
+               @cTag   = '#FFBFE5', @cHeroMuted = '#D5C0D4',
+               @cAccent= '#FF0096', @cOnAccent = '#191919',
+               @cCard  = '#FFFFFF', @cRule   = '#E8E8F7', @cText     = '#191919',
+               @cMuted = '#4A3A49', @cDim    = '#7A6B79', @cPreBg    = '#F7F2F6',
+               @cRed   = '#C62A15', @cOnRed  = '#FFFFFF',
+               @cAmber = '#E8A33D', @cOnAmber= '#191919',
+               @cGreen = '#3B5249', @cOnGreen= '#FFFFFF',
+               @cRad   = '14px',    @cRadSm  = '8px',
+               @cFont  = N'Poppins,"Segoe UI",Arial,sans-serif',
+               @cHeadFont = N'Youth,Poppins,"Segoe UI",Arial,sans-serif',
+               @BrandName = N'L<span class="amp">&amp;</span>C',
+               @BrandTag  = N'Prepared for L&amp;C by Molehill Data Services',
+               @FootLead  = N'Prepared for L&amp;C by Molehill Data Services &#183; james.parry@molehilldataservices.com',
+               @FileLead  = N'LandC-database-review-';
+    END
+    ELSE
+    BEGIN
+        SELECT @cPaper = '#F4F2F1', @cInk    = '#231F20', @cOnInk    = '#FFFFFF',
+               @cTag   = '#44C8F5', @cHeroMuted = '#BFBBBA',
+               @cAccent= '#44C8F5', @cOnAccent = '#231F20',
+               @cCard  = '#FFFFFF', @cRule   = '#E2DEDD', @cText     = '#231F20',
+               @cMuted = '#55504F', @cDim    = '#7A7473', @cPreBg    = '#F7F5F4',
+               @cRed   = '#D64545', @cOnRed  = '#FFFFFF',
+               @cAmber = '#F2A93B', @cOnAmber= '#231F20',
+               @cGreen = '#3FA66B', @cOnGreen= '#FFFFFF',
+               @cRad   = '0',       @cRadSm  = '0',
+               @cFont  = N'"Segoe UI",Arial,sans-serif',
+               @cHeadFont = N'"Segoe UI",Arial,sans-serif',
+               @BrandName = N'Molehill Data Services',
+               @BrandTag  = N'Catching molehills before they&#39;re mountains',
+               @FootLead  = N'Molehill Data Services &#183; james.parry@molehilldataservices.com',
+               @FileLead  = N'Molehill-database-review-';
+    END
+
+    -- Starts empty and is appended to, for the same reason @H is: a chain of string literals is
+    -- typed nvarchar(4000) however long it is, and the truncation happens before the assignment.
+    DECLARE @Css nvarchar(max) = N'';
+    SET @Css = @Css + N'
+body{margin:0;background:$paper$;font-family:$font$;color:$text$;font-size:14px;line-height:1.5}
+.wrap{max-width:1040px;margin:0 auto;padding:24px}
+.hero{background:$ink$;color:$onink$;padding:28px 32px;border-radius:$rad$}
+.brand{font-family:$headfont$;font-size:28px;font-weight:700;letter-spacing:-0.01em}
+.brand .amp{color:$tag$}
+.tag{color:$tag$;font-size:14px}
+.hero h1{font-family:$headfont$;font-size:20px;margin:20px 0 4px;font-weight:600}
+.meta{color:$heromuted$;font-size:13px}
+.rag{display:inline-block;margin-top:16px;padding:8px 16px;font-weight:700;font-size:15px;border-radius:$radsm$}
+.rag-red{background:$red$;color:$onred$}.rag-amber{background:$amber$;color:$onamber$}.rag-green{background:$green$;color:$ongreen$}
+h2{font-family:$headfont$;font-size:18px;border-bottom:3px solid $accent$;padding-bottom:6px;margin:34px 0 12px}
+h3{font-size:15px;margin:26px 0 8px;color:$muted$;text-transform:uppercase;letter-spacing:.08em}
+table{width:100%;border-collapse:collapse;background:$card$;font-size:13px;margin-bottom:10px}
+th{background:$ink$;color:$onink$;text-align:left;padding:8px 10px;font-weight:600}
+td{padding:7px 10px;border-bottom:1px solid $rule$;vertical-align:top}
+td.num{text-align:right;white-space:nowrap}';
+    SET @Css = @Css + N'
+.f{background:$card$;border-left:5px solid $rule$;margin-bottom:12px;padding:12px 16px;border-radius:$rad$}
+.f.action{border-left-color:$red$}.f.warning{border-left-color:$amber$}.f.info{border-left-color:$accent$}
+.f .top{display:flex;flex-wrap:wrap;gap:10px;align-items:baseline}
+.imp{display:inline-block;min-width:34px;text-align:center;font-weight:700;padding:2px 6px;background:$ink$;color:$onink$;border-radius:$radsm$}
+.f.action .imp{background:$red$;color:$onred$}.f.warning .imp{background:$amber$;color:$onamber$}.f.info .imp{background:$accent$;color:$onaccent$}
+.f .what{font-weight:700;font-size:15px}
+.f .obj{font-family:Consolas,monospace;font-size:12.5px;color:$muted$;word-break:break-word}
+.f .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:$dim$;font-weight:700;margin-top:10px}
+.f p{margin:3px 0 0}
+.f .ev{color:$muted$;font-size:12.5px}
+.f pre{background:$prebg$;border:1px solid $rule$;padding:8px 10px;overflow-x:auto;font-size:12px;margin:4px 0 0;border-radius:$radsm$}
+.note{color:$dim$;font-size:12px}
+.caveat{background:$card$;border-left:5px solid $accent$;padding:12px 16px;margin-bottom:12px;border-radius:$rad$}
+.foot{margin-top:40px;padding-top:12px;border-top:1px solid $rule$;color:$dim$;font-size:12px}
+@media print{body{background:$card$}.wrap{max-width:none;padding:0}.f,.caveat{break-inside:avoid}}
+';
+
+    -- Every $on...$ token begins with a character the shorter token cannot match against, so the
+    -- order of these is not load-bearing. Checked rather than assumed: $accent$ cannot match
+    -- inside $onaccent$, because there is no dollar immediately before its "accent".
+    SET @Css = REPLACE(@Css, N'$paper$',     @cPaper);
+    SET @Css = REPLACE(@Css, N'$ink$',       @cInk);
+    SET @Css = REPLACE(@Css, N'$onink$',     @cOnInk);
+    SET @Css = REPLACE(@Css, N'$tag$',       @cTag);
+    SET @Css = REPLACE(@Css, N'$heromuted$', @cHeroMuted);
+    SET @Css = REPLACE(@Css, N'$accent$',    @cAccent);
+    SET @Css = REPLACE(@Css, N'$onaccent$',  @cOnAccent);
+    SET @Css = REPLACE(@Css, N'$card$',      @cCard);
+    SET @Css = REPLACE(@Css, N'$rule$',      @cRule);
+    SET @Css = REPLACE(@Css, N'$text$',      @cText);
+    SET @Css = REPLACE(@Css, N'$muted$',     @cMuted);
+    SET @Css = REPLACE(@Css, N'$dim$',       @cDim);
+    SET @Css = REPLACE(@Css, N'$prebg$',     @cPreBg);
+    SET @Css = REPLACE(@Css, N'$red$',       @cRed);
+    SET @Css = REPLACE(@Css, N'$onred$',     @cOnRed);
+    SET @Css = REPLACE(@Css, N'$amber$',     @cAmber);
+    SET @Css = REPLACE(@Css, N'$onamber$',   @cOnAmber);
+    SET @Css = REPLACE(@Css, N'$green$',     @cGreen);
+    SET @Css = REPLACE(@Css, N'$ongreen$',   @cOnGreen);
+    SET @Css = REPLACE(@Css, N'$radsm$',     @cRadSm);
+    SET @Css = REPLACE(@Css, N'$rad$',       @cRad);
+    SET @Css = REPLACE(@Css, N'$headfont$',  @cHeadFont);
+    SET @Css = REPLACE(@Css, N'$font$',      @cFont);
+
+    -- Anything left means a token was added above and not given a value, which would ship a
+    -- stylesheet with "background:$paper$" in it and no obvious sign of why it looks wrong.
+    IF @Css LIKE N'%$%'
+    BEGIN
+        RAISERROR(N'The report stylesheet still has an unresolved $token$ in it. A colour was added to the sheet without being added to the palette.', 16, 1);
+        RETURN;
+    END
+
     DECLARE @H nvarchar(max) = N'';
     SET @H = @H +
 N'<!doctype html>
 <html lang="en-GB"><head><meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Database design review - ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</title><style>
-body{margin:0;background:#F4F2F1;font-family:"Segoe UI",Arial,sans-serif;color:#231F20;font-size:14px;line-height:1.5}
-.wrap{max-width:1040px;margin:0 auto;padding:24px}
-.hero{background:#231F20;color:#FFFFFF;padding:28px 32px}
-.brand{font-size:28px;font-weight:700;letter-spacing:-0.01em}
-.tag{color:#44C8F5;font-size:14px}
-.hero h1{font-size:20px;margin:20px 0 4px;font-weight:600}
-.meta{color:#BFBBBA;font-size:13px}
-.rag{display:inline-block;margin-top:16px;padding:8px 16px;font-weight:700;font-size:15px}
-.rag-red{background:#D64545;color:#FFFFFF}.rag-amber{background:#F2A93B;color:#231F20}.rag-green{background:#3FA66B;color:#FFFFFF}
-h2{font-size:18px;border-bottom:3px solid #44C8F5;padding-bottom:6px;margin:34px 0 12px}
-h3{font-size:15px;margin:26px 0 8px;color:#55504F;text-transform:uppercase;letter-spacing:.08em}
-table{width:100%;border-collapse:collapse;background:#FFFFFF;font-size:13px;margin-bottom:10px}
-th{background:#231F20;color:#FFFFFF;text-align:left;padding:8px 10px;font-weight:600}
-td{padding:7px 10px;border-bottom:1px solid #E2DEDD;vertical-align:top}
-td.num{text-align:right;white-space:nowrap}
-.f{background:#FFFFFF;border-left:5px solid #E2DEDD;margin-bottom:12px;padding:12px 16px}
-.f.action{border-left-color:#D64545}.f.warning{border-left-color:#F2A93B}.f.info{border-left-color:#44C8F5}
-.f .top{display:flex;flex-wrap:wrap;gap:10px;align-items:baseline}
-.imp{display:inline-block;min-width:34px;text-align:center;font-weight:700;padding:2px 6px;background:#231F20;color:#FFFFFF}
-.f.action .imp{background:#D64545}.f.warning .imp{background:#F2A93B;color:#231F20}.f.info .imp{background:#44C8F5;color:#231F20}
-.f .what{font-weight:700;font-size:15px}
-.f .obj{font-family:Consolas,monospace;font-size:12.5px;color:#55504F;word-break:break-word}
-.f .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:#7A7473;font-weight:700;margin-top:10px}
-.f p{margin:3px 0 0}
-.f .ev{color:#55504F;font-size:12.5px}
-.f pre{background:#F7F5F4;border:1px solid #E2DEDD;padding:8px 10px;overflow-x:auto;font-size:12px;margin:4px 0 0}
-.note{color:#7A7473;font-size:12px}
-.caveat{background:#FFFFFF;border-left:5px solid #44C8F5;padding:12px 16px;margin-bottom:12px}
-.foot{margin-top:40px;padding-top:12px;border-top:1px solid #E2DEDD;color:#7A7473;font-size:12px}
-@media print{body{background:#FFFFFF}.wrap{max-width:none;padding:0}.f,.caveat{break-inside:avoid}}
-</style></head><body><div class="wrap">
+<title>Database design review - ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</title><style>' + @Css + N'</style></head><body><div class="wrap">
 <div class="hero">
-  <div class="brand">Molehill Data Services</div>
-  <div class="tag">Catching molehills before they&#39;re mountains</div>
+  <div class="brand">' + @BrandName + N'</div>
+  <div class="tag">' + @BrandTag + N'</div>
   <h1>Database design review: ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</h1>
   <div class="meta">' + @NowText + N' &#183; '
   + CASE WHEN @IsAzureDb = 1 THEN N'Azure SQL Database' ELSE N'NOT Azure - Azure-only checks skipped' END
@@ -3342,14 +3472,14 @@ and anything that could be read from the catalog instead of from text was.</div>
 runs nothing it suggests. Where a statement is shown, it is a starting point for your own staff to
 read, test and decide on.</div>
 
-<div class="foot">Molehill Data Services &#183; james.parry@molehilldataservices.com<br />
+<div class="foot">' + @FootLead + N'<br />
 Database design review of ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N', ' + @NowText +
 N'. Molehill Data Services Ltd is a company registered in England and Wales, number 17219913.</div>
 </div></body></html>';
 
     SELECT  [HTML report]  = @H,
             [Characters]   = LEN(@H),
-            [Save it as]   = N'Molehill-database-review-' + REPLACE(DB_NAME(), N' ', N'-') + N'-' +
+            [Save it as]   = @FileLead + REPLACE(DB_NAME(), N' ', N'-') + N'-' +
                              CONVERT(nvarchar(10), @StartedAt, 23) + N'.html',
             [If it looks truncated] = N'SSMS cuts a grid cell at 65,535 characters by default. Raise it under ' +
                              N'Tools > Options > Query Results > SQL Server > Results to Grid, then open a NEW ' +

@@ -297,6 +297,77 @@ if ($leaked.Count) {
     Write-Host "  PASS  with sampling off the three data checks stand down and say why" -ForegroundColor Green
 }
 
+# ---------------------------------------------------------------------------------------------
+# Third pass: the other house style. The report can be dressed as L&C for a review that goes into
+# their own documentation, and the whole promise of that is that ONLY the dress changes. So this
+# asserts the document between the heading and the footer is byte for byte the same as the one
+# above, that the palette really did swap, that no $token$ was left unresolved in the stylesheet,
+# and that it still says on its face who prepared it. A brand that could quietly change a finding
+# would be a liability rather than a feature.
+# ---------------------------------------------------------------------------------------------
+function Get-ReviewHtml {
+    param([string] $BrandValue)
+    $t = [IO.File]::ReadAllText($healthPath) -replace '(?m)^(DECLARE @RunAnyway bit = )0;', '${1}1;'
+    $t = $t -replace '(?m)^(DECLARE @MinCounterDays int = )[^;]+;', '${1}0;'
+    $t = $t -replace "(?m)^(DECLARE @Brand varchar\(20\) = )'molehill';", ('${1}' + "'$BrandValue';")
+    $c = New-Object System.Data.SqlClient.SqlConnection $cs
+    $c.Open()
+    $m = $c.CreateCommand(); $m.CommandText = $t; $m.CommandTimeout = 900
+    $d = New-Object System.Data.DataSet
+    try { [void](New-Object System.Data.SqlClient.SqlDataAdapter $m).Fill($d) } finally { $c.Close() }
+    if ($d.Tables.Count -lt 6) { return $null }
+    return [string]$d.Tables[5].Rows[0]['HTML report']
+}
+
+$plain = Get-ReviewHtml 'molehill'
+$dress = Get-ReviewHtml 'landc'
+$typo  = Get-ReviewHtml 'not-a-house-style'
+$brandProblems = @()
+
+if (-not $plain -or -not $dress) {
+    $brandProblems += 'one of the two house styles produced no report at all'
+} else {
+    $cut = { param($h)
+        $a = $h.IndexOf('<h2>What was reviewed')
+        $b = $h.IndexOf('<div class="foot">')
+        if ($a -lt 0 -or $b -lt 0) { return $null }
+        $h.Substring($a, $b - $a)
+    }
+    $bodyA = & $cut $plain
+    $bodyB = & $cut $dress
+    if ($null -eq $bodyA -or $null -eq $bodyB) { $brandProblems += 'could not find the body of one of the reports' }
+    elseif ($bodyA -ne $bodyB)                 { $brandProblems += 'the findings differ between house styles, which they must never do' }
+
+    if ($dress -match '\$[a-z]+\$')            { $brandProblems += 'the stylesheet shipped with an unresolved $token$ in it' }
+    if ($plain -match '\$[a-z]+\$')            { $brandProblems += 'the Molehill stylesheet shipped with an unresolved $token$ in it' }
+
+    # the palette really did change, and did not leave the old one behind
+    foreach ($c in '#570554', '#FF0096', '#F5F2EB') {
+        if ($dress -notmatch [regex]::Escape($c)) { $brandProblems += "the L&C report has no $c in it" }
+    }
+    foreach ($c in '#231F20', '#44C8F5', '#F4F2F1') {
+        if ($dress -match [regex]::Escape($c))    { $brandProblems += "the L&C report still carries the Molehill colour $c" }
+        if ($plain -notmatch [regex]::Escape($c)) { $brandProblems += "the Molehill report has lost its own colour $c" }
+    }
+
+    # whoever it is dressed for, it has to say who wrote it
+    if ($dress -notmatch 'Molehill Data Services')  { $brandProblems += 'the L&C report does not say who prepared it' }
+    if ($dress -notmatch 'number 17219913')         { $brandProblems += 'the L&C report has lost the company registration' }
+    if ($dress -notmatch 'Prepared for L&amp;C')    { $brandProblems += 'the L&C report does not say who it was prepared for' }
+
+    # a typo in the setting must fall back, not ship a report with no colours in it
+    if (-not $typo)                                 { $brandProblems += 'an unknown house style stopped the review' }
+    elseif ($typo -notmatch [regex]::Escape('#231F20')) { $brandProblems += 'an unknown house style did not fall back to Molehill' }
+}
+
+if ($brandProblems.Count) {
+    $fail = $true
+    Write-Host '  FAIL  the house styles are not interchangeable:' -ForegroundColor Red
+    $brandProblems | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
+} else {
+    Write-Host '  PASS  both house styles carry the same findings, and both say who wrote them' -ForegroundColor Green
+}
+
 Write-Host ''
 if ($fail) { Write-Host '  FAILED' -ForegroundColor Red; exit 1 }
 Write-Host '  PASSED' -ForegroundColor Green
