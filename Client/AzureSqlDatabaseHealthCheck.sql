@@ -3095,7 +3095,9 @@ SELECT  [Health check]      = N'Azure SQL Database - database design review',
         [Service objective] = ISNULL(CAST(DATABASEPROPERTYEX(DB_NAME(), 'ServiceObjective') AS nvarchar(50)), N'(not applicable)'),
         [Compatibility]     = (SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()),
         [Collation]         = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')),
-        [Size MB]           = (SELECT CAST(SUM(ReservedPages) * 8 / 1024.0 AS decimal(12,1)) FROM #Obj),
+        -- ISNULL because #Obj can legitimately be empty: a database whose every object is
+        -- excluded, or one with no tables yet. SUM of nothing is NULL, not zero.
+        [Size MB]           = (SELECT ISNULL(CAST(SUM(ReservedPages) * 8 / 1024.0 AS decimal(12,1)), 0.0) FROM #Obj),
         [Tables]            = (SELECT COUNT(*) FROM #Obj),
         [Columns]           = (SELECT COUNT(*) FROM #Col),
         [Indexes]           = (SELECT COUNT(*) FROM #Idx WHERE index_id > 0),
@@ -3387,7 +3389,7 @@ N'<!doctype html>
 <tr><th>Collation</th><td>' + ISNULL(@DbCollation, N'(unknown)') + N'</td>
     <th>Indexes</th><td class="num">' + FORMAT((SELECT COUNT(*) FROM #Idx WHERE index_id > 0), 'N0') + N'</td></tr>
 <tr><th>Service objective</th><td>' + ISNULL(CAST(DATABASEPROPERTYEX(DB_NAME(), 'ServiceObjective') AS nvarchar(50)), N'(not applicable)') + N'</td>
-    <th>Size</th><td class="num">' + FORMAT((SELECT SUM(ReservedPages) * 8 / 1024.0 FROM #Obj), 'N1') + N' MB</td></tr>
+    <th>Size</th><td class="num">' + FORMAT((SELECT ISNULL(SUM(ReservedPages), 0) * 8 / 1024.0 FROM #Obj), 'N1') + N' MB</td></tr>
 <tr><th>Indexes measured</th><td>' + CAST(@PhysDone AS nvarchar(10)) + N' of ' + CAST(@PhysWanted AS nvarchar(10)) + N'</td>
     <th>Checks not run</th><td class="num">' + CAST((SELECT COUNT(*) FROM #NotChecked) AS nvarchar(10)) + N'</td></tr>
 </table>
@@ -3476,6 +3478,18 @@ read, test and decide on.</div>
 Database design review of ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N', ' + @NowText +
 N'. Molehill Data Services Ltd is a company registered in England and Wales, number 17219913.</div>
 </div></body></html>';
+
+    -- One NULL anywhere in that concatenation makes the whole document NULL, and a 200 KB
+    -- report becomes an empty cell with nothing to say which expression did it. An empty
+    -- #Obj did exactly that once. Cheaper to say so here than to find it in a client's inbox.
+    IF @H IS NULL
+        SET @H = N'<!doctype html><html lang="en-GB"><head><meta charset="utf-8" />' +
+                 N'<title>Database design review</title></head><body>' +
+                 N'<h1>The report could not be built</h1><p>Something in this script produced NULL ' +
+                 N'while the document was being assembled, which discards all of it. The findings ' +
+                 N'themselves are intact in the result grids. Please send this line to Molehill ' +
+                 N'Data Services: the review of ' + ISNULL(DB_NAME(), N'(unknown)') + N' built a ' +
+                 N'NULL report.</p></body></html>';
 
     SELECT  [HTML report]  = @H,
             [Characters]   = LEN(@H),

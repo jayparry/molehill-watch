@@ -68,6 +68,36 @@
     palette, the type and the heading. The findings, the wording and the attribution are the same
     in both, and either way the report says on its face that Molehill prepared it.
 
+.PARAMETER Set
+    Any other setting from the SETTINGS block at the top of the review script, as a hashtable.
+    This is how exclusions are passed:
+
+      -Set @{ ExcludeSchemas = 'cdc,tSQLt,HangFire,dba' }
+      -Set @{ ExcludePatterns = 'dba.%,%_CT,__EFMigrationsHistory' }
+
+    Numbers, strings and $true / $false are all accepted, and quoted correctly for T-SQL on the
+    way in, so a pattern with an apostrophe in it is a pattern and not a syntax error. A name that
+    is not a setting, or a value of the wrong kind, is refused before anything connects.
+
+    -Set is applied last, so where it overlaps a dedicated switch, -Set wins.
+
+.PARAMETER ListSettings
+    Print every setting the review script has, with its type, its default and what it does, and
+    stop. Read out of the script itself, so it cannot fall behind. Needs no server and connects
+    to nothing.
+
+.PARAMETER OutputFolder
+    Where to write the report. Defaults to a DatabaseReviews folder beside wherever you are. It is
+    created if it does not exist, and the file is named for the database and the date.
+
+.PARAMETER Open
+    Open the report in whatever handles .html once it is written.
+
+.PARAMETER RunAnyway
+    Testing only. The review refuses to run on anything that is not Azure SQL Database, because
+    some of what it checks is not true elsewhere and half an answer is worse than none. This
+    overrides that, and the Azure-only checks are then skipped rather than guessed.
+
 .PARAMETER SampleData
     Also read application data, to prove which columns are far wider than anything stored in them.
     Needs SELECT. Off unless asked for, and the report says so on its face when it is used.
@@ -82,12 +112,26 @@
     .\Save-HealthCheckReport.ps1 -Server contoso-sql.database.windows.net -Database Orders -SqlCredential (Get-Credential)
 
 .EXAMPLE
+    Leaving other people's objects out of it. The dba schema holds Ola Hallengren and the First
+    Responder Kit, and the _CT tables belong to change tracking:
+
+    .\Save-HealthCheckReport.ps1 -Server contoso-sql.database.windows.net -Database Orders `
+        -Authentication EntraInteractive `
+        -Set @{ ExcludeSchemas = 'cdc,tSQLt,HangFire,dba'; ExcludePatterns = '%\_CT,__EFMigrationsHistory' }
+
+.EXAMPLE
+    See what can be set, without connecting to anything:
+
+    .\Save-HealthCheckReport.ps1 -ListSettings
+
+.EXAMPLE
     .\Save-HealthCheckReport.ps1 -Server localhost -Database MolehillAdmin -RunAnyway -Open
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
-    [Parameter(Mandatory)] [string] $Server,
-    [Parameter(Mandatory)] [string] $Database,
+    [Parameter(Mandatory, ParameterSetName = 'Run')] [string] $Server,
+    [Parameter(Mandatory, ParameterSetName = 'Run')] [string] $Database,
+    [Parameter(Mandatory, ParameterSetName = 'List')] [switch] $ListSettings,
     [ValidateSet('Windows', 'Sql', 'Token',
                  'EntraIntegrated', 'EntraInteractive', 'EntraPassword',
                  'EntraDefault', 'EntraManagedIdentity')]
@@ -111,21 +155,90 @@ $path = Join-Path $repo 'Client\AzureSqlDatabaseHealthCheck.sql'
 if (-not (Test-Path $path)) { throw "Cannot find the review script at $path" }
 
 $sql = [IO.File]::ReadAllText($path)
-if ($RunAnyway)  { $sql = $sql -replace '(?m)^(DECLARE @RunAnyway bit = )0;',  '${1}1;' }
-if ($SampleData) { $sql = $sql -replace '(?m)^(DECLARE @SampleData bit = )0;', '${1}1;' }
-if ($Brand -ne 'molehill') {
-    $p = "(?m)^(DECLARE @Brand varchar\(20\) = )'molehill';"
-    if ($sql -notmatch $p) { throw 'Cannot find the @Brand setting in the review script.' }
-    $sql = $sql -replace $p, ('${1}' + "'$Brand';")
+
+# ------------------------------------------------------------------------------- settings --
+# The settings are read out of the script rather than listed here. The alternative is a copy of
+# the list in this file, and a copy goes stale the first time a setting is added: you find out
+# when -Set tells somebody a real setting does not exist, which is what it used to do.
+$SettingType = 'bit|tinyint|smallint|int|bigint|decimal\s*\([^)]*\)|n?varchar\s*\((?:max|\d+)\)|n?char\s*\(\d+\)'
+
+function Get-ReviewSetting {
+    param([string] $Text)
+    $a = $Text.IndexOf('-- ============================================================= SETTINGS ====')
+    $b = $Text.IndexOf('-- ======================================================== PLATFORM GUARD ====')
+    if ($a -lt 0 -or $b -lt $a) { throw 'Cannot find the SETTINGS block in the review script.' }
+    $block = $Text.Substring($a, $b - $a)
+    # The explanation of a setting is the comment on its own line plus any indented comment lines
+    # under it, which is where the long ones live.
+    $p = '(?m)^DECLARE @(?<name>\w+)\s+(?<type>' + $SettingType + ')\s*=\s*(?<value>[^;\r\n]+);' +
+         '(?<rest>[^\r\n]*)(?<more>(?:\r?\n[ \t]+--[^\r\n]*)*)'
+    foreach ($m in [regex]::Matches($block, $p)) {
+        $about = ($m.Groups['rest'].Value + ' ' + $m.Groups['more'].Value) -replace '--', ' '
+        [pscustomobject]@{
+            Name    = $m.Groups['name'].Value
+            Type    = $m.Groups['type'].Value
+            Default = $m.Groups['value'].Value.Trim()
+            About   = ($about -replace '\s+', ' ').Trim()
+        }
+    }
 }
-foreach ($k in $Set.Keys) {
-    $p = '(?m)^(DECLARE @' + [regex]::Escape($k) + ' (?:bit|bigint|int) = )[^;]+;'
-    if ($sql -notmatch $p) { throw "No setting called @$k in the review script." }
-    $sql = $sql -replace $p, ('${1}' + $Set[$k] + ';')
+
+function Set-ReviewSetting {
+    param([string] $Text, [string] $Name, $Value)
+    $p = '(?m)^DECLARE @' + [regex]::Escape($Name) + '\s+(?<type>' + $SettingType + ')\s*=\s*(?<value>[^;\r\n]+);'
+    $m = [regex]::Match($Text, $p)
+    if (-not $m.Success) {
+        $known = ((Get-ReviewSetting $Text | ForEach-Object { $_.Name }) -join ', ')
+        throw ("There is no setting called @$Name in the review script.`n`n" +
+               "The settings are: $known`n`n" +
+               'Run with -ListSettings to see them with their types, defaults and what they do.')
+    }
+    $type = $m.Groups['type'].Value
+    if ($Value -is [bool]) { $Value = if ($Value) { 1 } else { 0 } }
+    $v = [string]$Value
+    if ($type -match '^(bit|tinyint|smallint|int|bigint|decimal)') {
+        if ($v -notmatch '^-?\d+(\.\d+)?$') { throw "@$Name is $type, so it takes a number. Got '$v'." }
+        if ($type -eq 'bit' -and $v -notin @('0', '1')) { throw "@$Name is a bit, so it takes 0 or 1, or `$true or `$false. Got '$v'." }
+        $literal = $v
+    } else {
+        # Quoted here rather than by whoever is calling, so a LIKE pattern containing an apostrophe
+        # is a pattern and not a syntax error three thousand lines into somebody's production run.
+        $literal = $(if ($type -like 'n*') { 'N' } else { '' }) + "'" + ($v -replace "'", "''") + "'"
+    }
+    # Spliced by position, not by -replace: a dollar in the value would be read as a capture group
+    # reference, and LIKE patterns are exactly the kind of value that is full of punctuation.
+    $g = $m.Groups['value']
+    return $Text.Remove($g.Index, $g.Length).Insert($g.Index, $literal)
 }
-if ($sql -notmatch '(?m)^DECLARE @HtmlReport bit = 1;') {
-    $sql = $sql -replace '(?m)^(DECLARE @HtmlReport bit = )0;', '${1}1;'
+
+if ($ListSettings) {
+    Write-Host ''
+    Write-Host '  Settings in Client\AzureSqlDatabaseHealthCheck.sql, for -Set:' -ForegroundColor Cyan
+    Write-Host ''
+    foreach ($o in Get-ReviewSetting $sql) {
+        Write-Host ("  {0,-22} {1,-16} {2}" -f $o.Name, $o.Type, $o.Default) -ForegroundColor White
+        if ($o.About) {
+            $line = ''
+            foreach ($w in ($o.About -split ' ')) {
+                if (($line + ' ' + $w).Length -gt 86) { Write-Host "      $line" -ForegroundColor DarkGray; $line = $w }
+                else { $line = if ($line) { "$line $w" } else { $w } }
+            }
+            if ($line) { Write-Host "      $line" -ForegroundColor DarkGray }
+        }
+        Write-Host ''
+    }
+    Write-Host '  -Set @{ ExcludeSchemas = ''cdc,dba''; MinRows = 500; IncludeInfo = $false }' -ForegroundColor DarkGray
+    Write-Host ''
+    return
 }
+
+# Everything goes through the same door, including the dedicated switches, so there is one place
+# that can be wrong about how a setting is written rather than four.
+if ($RunAnyway)  { $sql = Set-ReviewSetting $sql 'RunAnyway'  1 }
+if ($SampleData) { $sql = Set-ReviewSetting $sql 'SampleData' 1 }
+if ($Brand -ne 'molehill') { $sql = Set-ReviewSetting $sql 'Brand' $Brand }
+$sql = Set-ReviewSetting $sql 'HtmlReport' 1
+foreach ($k in $Set.Keys) { $sql = Set-ReviewSetting $sql $k $Set[$k] }
 
 # --------------------------------------------------------------------------------- sign-in --
 # Shared, word for word, with Client\Get-AzureSqlDatabaseReport.ps1. Both of these are single
@@ -266,6 +379,11 @@ if ($ds.Tables.Count -lt 6) { throw "Expected six result sets and got $($ds.Tabl
 
 $header = $ds.Tables[0].Rows[0]
 $report = $ds.Tables[5].Rows[0]
+if ($report['HTML report'] -is [DBNull]) {
+    throw ('The review ran but produced no report. The findings themselves are in the result ' +
+           'grids, so this is a fault in the report builder rather than in the database. Run the ' +
+           'script in SSMS to see grids 1 to 5.')
+}
 $html   = [string]$report['HTML report']
 
 if ($html.Length -ne [int]$report['Characters']) {

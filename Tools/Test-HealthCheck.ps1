@@ -423,6 +423,82 @@ if ($orphans.Count) {
     Write-Host "  PASS  all $($handled.Count) Entra modes map to a real Authentication keyword" -ForegroundColor Green
 }
 
+# ---------------------------------------------------------------------------------------------
+# -Set, which is how exclusions are passed from PowerShell. It used to match bit, bigint and int
+# only, so @ExcludeSchemas and @ExcludePatterns - the two settings anybody actually wants to
+# change - could not be set at all, and the refusal claimed they did not exist. Every part of
+# that round trip is asserted here: that -ListSettings offers all of them, that a string one
+# really lands in the script, that a value full of punctuation survives being quoted, and that a
+# wrong name or a wrong kind of value is refused before anything connects.
+# ---------------------------------------------------------------------------------------------
+$saverPath = Join-Path $PSScriptRoot 'Save-HealthCheckReport.ps1'
+$tmpOut = Join-Path ([IO.Path]::GetTempPath()) ('mw-settings-' + [Guid]::NewGuid().ToString('N'))
+$setProblems = @()
+
+$settingsText = [IO.File]::ReadAllText($healthPath)
+$sA = $settingsText.IndexOf('-- ============================================================= SETTINGS ====')
+$sB = $settingsText.IndexOf('-- ======================================================== PLATFORM GUARD ====')
+if ($sA -lt 0 -or $sB -lt $sA) { $setProblems += 'cannot find the SETTINGS block in the review script' }
+else {
+    $declaredSettings = @([regex]::Matches($settingsText.Substring($sA, $sB - $sA), '(?m)^DECLARE @(\w+)\s') |
+                          ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    $listedText = (& $saverPath -ListSettings 6>&1 | Out-String)
+    $absentFromList = @($declaredSettings | Where-Object { $listedText -notmatch ('(?m)^\s+' + [regex]::Escape($_) + '\s') })
+    if ($absentFromList.Count) { $setProblems += "-ListSettings does not offer: $($absentFromList -join ', ')" }
+    elseif ($declaredSettings.Count -lt 10) { $setProblems += "only $($declaredSettings.Count) settings found, which cannot be right" }
+}
+
+# A string setting, landing for real. Excluding both schemas empties the fixture, which is also
+# the case that used to produce a NULL document: SUM over no rows is NULL, and one NULL anywhere
+# in that concatenation discards the whole report.
+try {
+    $r = & $saverPath -Server $Server -Database $Database -RunAnyway -OutputFolder $tmpOut `
+                      -Set @{ ExcludeSchemas = 'dbo,dba' } 6>&1 | Out-String
+    $wrote = @(Get-ChildItem $tmpOut -Filter *.html -ErrorAction SilentlyContinue)
+    if ($wrote.Count -ne 1) { $setProblems += 'excluding every schema wrote no report' }
+    else {
+        $body = [IO.File]::ReadAllText($wrote[0].FullName)
+        if (-not $body.StartsWith('<!doctype html>'))     { $setProblems += 'the all-excluded report is not a document' }
+        if ($body -match 'could not be built')            { $setProblems += 'the all-excluded report came out NULL again' }
+        # Naming the schema that was passed in is the whole round trip: the value left PowerShell,
+        # was quoted as a T-SQL literal, parsed, and acted on.
+        foreach ($schema in 'dba', 'dbo') {
+            if ($body -notmatch ('excluded schema \(' + $schema + '\)')) {
+                $setProblems += "the all-excluded report never mentions the $schema schema, so the setting did not land"
+            }
+        }
+    }
+} catch { $setProblems += "setting a string setting threw: $($_.Exception.Message)" }
+
+# Punctuation. An apostrophe has to be doubled or the script will not parse, and a dollar must not
+# be read as a regex capture reference on the way in.
+try { & $saverPath -Server $Server -Database $Database -RunAnyway -OutputFolder $tmpOut `
+                   -Set @{ ExcludePatterns = "O'Brien`$1%,%Guid%" } 6>&1 | Out-Null }
+catch { $setProblems += "a pattern with an apostrophe and a dollar in it threw: $($_.Exception.Message)" }
+
+# And the refusals, each of which must name the problem rather than the wrong cause.
+$refusals = @(
+    @{ Set = @{ MinRows = 'banana' }; Expect = 'takes a number' },
+    @{ Set = @{ IncludeInfo = 7 };    Expect = 'takes 0 or 1' },
+    @{ Set = @{ Wibble = 1 };         Expect = 'no setting called @Wibble' }
+)
+foreach ($r in $refusals) {
+    $got = ''
+    try { & $saverPath -Server $Server -Database $Database -RunAnyway -OutputFolder $tmpOut -Set $r.Set 6>&1 | Out-Null }
+    catch { $got = $_.Exception.Message }
+    if (-not $got)                      { $setProblems += "$($r.Set.Keys) was accepted and should not have been" }
+    elseif ($got -notlike "*$($r.Expect)*") { $setProblems += "refusing $($r.Set.Keys) did not say '$($r.Expect)': $got" }
+}
+if (Test-Path $tmpOut) { Remove-Item $tmpOut -Recurse -Force -ErrorAction SilentlyContinue }
+
+if ($setProblems.Count) {
+    $fail = $true
+    Write-Host '  FAIL  -Set does not do what the help says:' -ForegroundColor Red
+    $setProblems | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
+} else {
+    Write-Host '  PASS  -Set reaches every setting, quotes strings, and refuses the rest by name' -ForegroundColor Green
+}
+
 Write-Host ''
 if ($fail) { Write-Host '  FAILED' -ForegroundColor Red; exit 1 }
 Write-Host '  PASSED' -ForegroundColor Green

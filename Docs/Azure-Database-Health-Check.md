@@ -122,6 +122,20 @@ That last one only acts when the tool's **signature object** is actually present
 reviewed like anything else. Without that check, excluding by name alone would quietly hide an
 application's own table for sharing a name with somebody's utility.
 
+Those are settings in the `SETTINGS` block at the top of the script, so in SSMS you edit them and
+press F5. Running it through `Save-HealthCheckReport.ps1` instead, they are passed as `-Set`:
+
+```powershell
+.\Save-HealthCheckReport.ps1 -Server contoso.database.windows.net -Database Orders `
+    -Authentication EntraInteractive `
+    -Set @{ ExcludeSchemas = 'cdc,tSQLt,HangFire,dba'; ExcludePatterns = '%\_CT,__EFMigrationsHistory' }
+```
+
+`-Set` reaches every setting there is, whatever its type, and quotes strings for T-SQL on the way
+in so a pattern with an apostrophe in it stays a pattern. A name that is not a setting, or a value
+of the wrong kind, is refused before anything connects. `-ListSettings` prints the lot, with types,
+defaults and what each one does, read out of the script itself so it cannot go stale.
+
 **Everything left out is counted and named**, in the same grid as the checks that could not run,
 with examples. An exclusion that hides itself is indistinguishable from a database with nothing
 wrong, which is the one thing this report must never be. If you disagree with something being
