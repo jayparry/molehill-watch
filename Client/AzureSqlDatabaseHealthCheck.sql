@@ -87,6 +87,19 @@ DECLARE @MaxIndexesForPhysical int = 300;   -- the one expensive call in the scr
 DECLARE @PhysicalStatsMode varchar(10) = 'LIMITED';  -- 'SAMPLED' also measures how full the pages
                                             -- actually are, which is what proves a fill factor is
                                             -- wasting space. It reads more, so it is not default.
+DECLARE @ExcludeSchemas nvarchar(400) = N'cdc,tSQLt,HangFire';
+                                    -- whole schemas to leave alone, comma separated. These are
+                                    -- somebody else's and nothing in the report could be acted on.
+DECLARE @ExcludePatterns nvarchar(max) = N'';
+                                    -- LIKE patterns matched against schema.object, comma
+                                    -- separated. 'dba.%' skips a schema's worth, '%\_CT' a
+                                    -- naming family, '__EFMigrationsHistory' one table.
+DECLARE @ExcludeKnownTools bit = 1; -- recognise third-party kit by its own signature objects and
+                                    -- leave it alone: Ola Hallengren, the First Responder Kit,
+                                    -- sp_WhoIsActive, EF migrations, replication, and so on. Each
+                                    -- one found is named and counted in the not-checked grid.
+DECLARE @SpellingMinUses int = 5;   -- a token has to appear this often before the spelling check
+                                    -- treats it as the established spelling to measure against
 DECLARE @HtmlReport bit = 1;        -- 1 adds a sixth result set holding a complete, self-contained
                                     -- HTML report: the thing you send a client. Save the cell as
                                     -- .html. See the note on SSMS truncation in the header.
@@ -218,6 +231,8 @@ INSERT #Check (CheckCode, Category, Title, BaseWeight, Class, Confidence) VALUES
  ('NAM-006', 'Naming',    N'Everything is in dbo',                          2.0, 'Info',    'Low'),
  ('NAM-007', 'Naming',    N'Constraint name was generated, not chosen',     5.0, 'Warning', 'High'),
  ('NAM-008', 'Naming',    N'Name contains a character outside ASCII',       4.0, 'Warning', 'High'),
+ ('NAM-009', 'Naming',    N'Name is one letter away from the one used elsewhere', 5.0, 'Warning', 'High'),
+ ('NAM-010', 'Naming',    N'Name contains a commonly misspelled word',       3.0, 'Info',    'Medium'),
  ('OLD-001', 'Leftovers', N'Looks like a backup or a copy of a table',      8.0, 'Warning', 'Medium'),
  ('OLD-002', 'Leftovers', N'Two tables with identical columns',             6.0, 'Warning', 'Medium'),
  ('OLD-003', 'Leftovers', N'Empty table, and not a new one',                4.0, 'Info',    'Medium'),
@@ -321,6 +336,102 @@ CREATE TABLE #Idx (
     PRIMARY KEY (object_id, index_id)
 );
 
+/*--- What is not ours, and is therefore not worth reporting ----------------------------------
+
+      A real database is full of other people's objects: a maintenance solution, a diagnostic kit,
+      a migrations table, whatever change data capture put there. Reporting on them is worse than
+      useless - nobody can act on any of it, and forty findings about somebody else's schema bury
+      the four about yours.
+
+      Three ways to say so, in increasing order of bluntness: a schema, a pattern, or let the
+      script recognise the tool itself. Everything excluded is COUNTED AND NAMED in the
+      not-checked grid, because an exclusion that hides itself is indistinguishable from a clean
+      database, which is the one thing this report must never be.                            ---*/
+
+CREATE TABLE #Excluded (object_id int NULL, SchemaName sysname NOT NULL, ObjectName sysname NOT NULL, Reason nvarchar(200) NOT NULL);
+
+-- The signature is what proves the tool is actually installed. Without it, excluding a table
+-- called Queue or VersionInfo would quietly hide an application's own table that happens to share
+-- a name with somebody's utility.
+CREATE TABLE #Tool (Tool nvarchar(80) NOT NULL, Signature nvarchar(128) NOT NULL, Pattern nvarchar(128) NOT NULL);
+
+IF @ExcludeKnownTools = 1
+INSERT #Tool (Tool, Signature, Pattern) VALUES
+ (N'Ola Hallengren maintenance solution', N'CommandLog', N'CommandLog'),
+ (N'Ola Hallengren maintenance solution', N'CommandLog', N'CommandExecute'),
+ (N'Ola Hallengren maintenance solution', N'CommandLog', N'DatabaseBackup'),
+ (N'Ola Hallengren maintenance solution', N'CommandLog', N'DatabaseIntegrityCheck'),
+ (N'Ola Hallengren maintenance solution', N'CommandLog', N'IndexOptimize'),
+ (N'Ola Hallengren maintenance solution', N'CommandLog', N'Queue'),
+ (N'Ola Hallengren maintenance solution', N'CommandLog', N'QueueDatabase'),
+ (N'First Responder Kit (Brent Ozar)',    N'sp_Blitz',   N'sp\_Blitz%'),
+ (N'First Responder Kit (Brent Ozar)',    N'sp_Blitz',   N'sp\_AllNightLog%'),
+ (N'First Responder Kit (Brent Ozar)',    N'sp_Blitz',   N'sp\_DatabaseRestore'),
+ (N'First Responder Kit (Brent Ozar)',    N'sp_Blitz',   N'sp\_foreachdb'),
+ (N'First Responder Kit (Brent Ozar)',    N'sp_Blitz',   N'sp\_ineachdb'),
+ (N'First Responder Kit (Brent Ozar)',    N'sp_Blitz',   N'Blitz%'),
+ (N'First Responder Kit (Brent Ozar)',    N'sp_Blitz',   N'SqlServerVersions'),
+ (N'sp_WhoIsActive (Adam Machanic)',      N'sp_WhoIsActive', N'sp\_WhoIsActive'),
+ (N'Entity Framework migrations',         N'__EFMigrationsHistory', N'\_\_EFMigrationsHistory'),
+ (N'Entity Framework migrations',         N'__MigrationHistory',    N'\_\_MigrationHistory'),
+ (N'SSDT refactor log',                   N'__RefactorLog',         N'\_\_RefactorLog'),
+ (N'SSMS database diagrams',              N'sysdiagrams',           N'sysdiagrams'),
+ (N'SSMS database diagrams',              N'dtproperties',          N'dtproperties'),
+ (N'DbUp / RoundhousE migrations',        N'SchemaVersions',        N'SchemaVersions'),
+ (N'DbUp / RoundhousE migrations',        N'ScriptsRun',            N'ScriptsRun%'),
+ (N'DbUp / RoundhousE migrations',        N'RoundhousE',            N'RoundhousE%'),
+ (N'FluentMigrator',                      N'VersionInfo',           N'VersionInfo'),
+ (N'Quartz.NET scheduler',                N'QRTZ_LOCKS',            N'QRTZ\_%'),
+ (N'ASP.NET session state',               N'ASPStateTempSessions',  N'ASPStateTemp%'),
+ (N'Change data capture',                 N'systranschemas',        N'systranschemas'),
+ (N'Replication',                         N'MSreplication_objects', N'MSreplication\_%'),
+ (N'Replication',                         N'MSreplication_objects', N'MSpeer\_%'),
+ (N'Change tracking',                     N'MSchange_tracking_history', N'MSchange\_tracking\_%');
+
+BEGIN TRY
+    -- by schema
+    INSERT #Excluded (object_id, SchemaName, ObjectName, Reason)
+    SELECT o.object_id, s.name, o.name, N'in an excluded schema (' + s.name + N')'
+    FROM sys.objects o
+    JOIN sys.schemas s ON s.schema_id = o.schema_id
+    WHERE o.is_ms_shipped = 0
+      AND EXISTS (SELECT 1 FROM STRING_SPLIT(@ExcludeSchemas, ',') x
+                  WHERE LTRIM(RTRIM(x.value)) <> N'' AND s.name = LTRIM(RTRIM(x.value)));
+
+    -- by pattern, matched against schema.object so 'dba.%' works as naturally as '%\_CT'
+    INSERT #Excluded (object_id, SchemaName, ObjectName, Reason)
+    SELECT o.object_id, s.name, o.name, N'matched the excluded pattern ' + x.p
+    FROM sys.objects o
+    JOIN sys.schemas s ON s.schema_id = o.schema_id
+    CROSS APPLY (SELECT p = LTRIM(RTRIM(value)) FROM STRING_SPLIT(@ExcludePatterns, ',')) x
+    WHERE o.is_ms_shipped = 0
+      AND x.p <> N''
+      AND (s.name + N'.' + o.name LIKE x.p ESCAPE N'\' OR o.name LIKE x.p ESCAPE N'\')
+      AND NOT EXISTS (SELECT 1 FROM #Excluded e WHERE e.object_id = o.object_id);
+
+    -- by recognising the tool, but only where its signature object is actually present
+    INSERT #Excluded (object_id, SchemaName, ObjectName, Reason)
+    SELECT DISTINCT o.object_id, s.name, o.name, N'belongs to ' + t.Tool
+    FROM sys.objects o
+    JOIN sys.schemas s ON s.schema_id = o.schema_id
+    JOIN #Tool t ON o.name LIKE t.Pattern ESCAPE N'\'
+    WHERE o.is_ms_shipped = 0
+      AND EXISTS (SELECT 1 FROM sys.objects sig WHERE sig.name = t.Signature)
+      AND NOT EXISTS (SELECT 1 FROM #Excluded e WHERE e.object_id = o.object_id);
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(exclusions)', N'The exclusion list could not be built, so NOTHING was excluded and the ' +
+            N'report below covers every object in the database: ' + ERROR_MESSAGE());
+END CATCH
+
+-- said out loud, per reason, so the reader can see what was left out and disagree with it
+INSERT #NotChecked (CheckCode, Reason)
+SELECT '(excluded)', CAST(COUNT(*) AS nvarchar(10)) + N' object(s) ' + e.Reason +
+       N'. Examples: ' + LEFT(STRING_AGG(CAST(e.SchemaName + N'.' + e.ObjectName AS nvarchar(max)), N', '), 200)
+FROM #Excluded e
+GROUP BY e.Reason;
+
 BEGIN TRY
     INSERT #Obj (object_id, SchemaName, TableName, FullName, [Rows], ReservedPages,
                  create_date, modify_date, IsHistoryTable, HasTemporal)
@@ -339,7 +450,8 @@ BEGIN TRY
         WHERE ps.object_id = t.object_id
     ) p
     WHERE t.is_ms_shipped = 0
-      AND t.type = 'U';
+      AND t.type = 'U'
+      AND NOT EXISTS (SELECT 1 FROM #Excluded e WHERE e.object_id = t.object_id);
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason)
@@ -1960,6 +2072,7 @@ BEGIN TRY
            s.name, m.name, QUOTENAME(s.name) + N'.' + QUOTENAME(m.name)
     FROM sys.objects m JOIN sys.schemas s ON s.schema_id = m.schema_id
     WHERE m.is_ms_shipped = 0 AND m.type IN ('P', 'V', 'FN', 'IF', 'TF')
+      AND NOT EXISTS (SELECT 1 FROM #Excluded e WHERE e.object_id = m.object_id)
     UNION ALL
     SELECT N'index', o.SchemaName, i.IndexName, o.FullName + N'.' + QUOTENAME(i.IndexName)
     FROM #Idx i JOIN #Obj o ON o.object_id = i.object_id
@@ -2140,6 +2253,7 @@ BEGIN TRY
     WHERE o.is_ms_shipped = 0
       AND o.type IN ('D', 'C', 'PK', 'UQ', 'F')
       AND o.parent_object_id <> 0
+      AND EXISTS (SELECT 1 FROM #Obj ours WHERE ours.object_id = o.parent_object_id)
       AND (o.name COLLATE Latin1_General_BIN2 LIKE N'PK[_][_]%'
         OR o.name COLLATE Latin1_General_BIN2 LIKE N'DF[_][_]%'
         OR o.name COLLATE Latin1_General_BIN2 LIKE N'UQ[_][_]%'
@@ -2165,6 +2279,147 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-008', ERROR_MESSAGE());
+END CATCH
+
+/*--- Names that do not match the names around them --------------------------------------------
+
+      A column called CsutomerId sitting among ninety-four CustomerIds is not a style question.
+      Everybody who writes a query against it has to remember the exception, autocomplete stops
+      helping, and a join written from memory fails in a way that reads like a data problem.
+
+      The check measures the database against ITSELF rather than against a dictionary, which is
+      what keeps it quiet: a name is only odd if the database as a whole disagrees with it. A
+      deliberate abbreviation has nothing to disagree with, so tbl_cnt, qty and amt never appear.
+      Nothing here is about any person, and the finding is written so that it reads as what it is,
+      a consistency problem in the schema.                                                   ---*/
+
+CREATE TABLE #Token (
+    Kind       varchar(10)   NOT NULL,
+    FullName   nvarchar(520) NOT NULL,
+    ObjectName sysname       NOT NULL,
+    Token      nvarchar(128) NOT NULL
+);
+CREATE TABLE #TokenUse (Token nvarchar(128) NOT NULL PRIMARY KEY, Uses int NOT NULL);
+
+BEGIN TRY
+    -- Names are split on underscores AND on camelCase, by rebuilding each name with an underscore
+    -- inserted wherever a lower-case letter is followed by an upper-case one, then splitting on
+    -- underscores. The comparison is forced to a binary collation: a LIKE or BETWEEN range follows
+    -- the collation's sort order rather than code points, so [A-Z] does not mean what it reads as
+    -- under an ordinary collation.
+    ;WITH tally AS (SELECT TOP (140) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_objects),
+    src AS (
+        SELECT Kind = 'table', o.FullName, ObjectName = o.TableName, Name = o.TableName FROM #Obj o
+        UNION ALL
+        SELECT 'column', o.FullName + N'.' + QUOTENAME(c.ColumnName), c.ColumnName, c.ColumnName
+        FROM #Col c JOIN #Obj o ON o.object_id = c.object_id
+        WHERE c.is_computed = 0
+    ),
+    spaced AS (
+        SELECT s.Kind, s.FullName, s.ObjectName,
+               Normalised = STRING_AGG(CAST(
+                   CASE WHEN t.n > 1
+                         AND SUBSTRING(s.Name, t.n, 1) COLLATE Latin1_General_BIN2 BETWEEN 'A' AND 'Z'
+                         AND SUBSTRING(s.Name, t.n - 1, 1) COLLATE Latin1_General_BIN2 BETWEEN 'a' AND 'z'
+                        THEN N'_' + SUBSTRING(s.Name, t.n, 1)
+                        ELSE SUBSTRING(s.Name, t.n, 1) END AS nvarchar(max)), N'')
+                   WITHIN GROUP (ORDER BY t.n)
+        FROM src s
+        JOIN tally t ON t.n <= LEN(s.Name)
+        GROUP BY s.Kind, s.FullName, s.ObjectName, s.Name
+    )
+    INSERT #Token (Kind, FullName, ObjectName, Token)
+    SELECT sp.Kind, sp.FullName, sp.ObjectName, LOWER(v.value)
+    FROM spaced sp
+    CROSS APPLY STRING_SPLIT(sp.Normalised, N'_') v
+    WHERE LEN(v.value) >= 5;            -- shorter than this is an abbreviation, not a word
+
+    INSERT #TokenUse (Token, Uses) SELECT Token, COUNT(*) FROM #Token GROUP BY Token;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason)
+    VALUES ('(names split)', N'Object names could not be broken into words, so the two spelling checks did not run: ' + ERROR_MESSAGE());
+END CATCH
+
+-- NAM-009  One adjacent transposition away from a spelling the database uses everywhere else.
+BEGIN TRY
+    ;WITH tally AS (SELECT TOP (140) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_objects),
+    rare AS (SELECT Token, Uses FROM #TokenUse WHERE Uses <= 2 AND LEN(Token) >= 5),
+    swapped AS (
+        SELECT r.Token, r.Uses,
+               -- both characters are taken from the ORIGINAL token, so this is a swap and not two
+               -- overlapping replacements
+               Candidate = STUFF(STUFF(r.Token, t.n, 1, SUBSTRING(r.Token, t.n + 1, 1)),
+                                 t.n + 1, 1, SUBSTRING(r.Token, t.n, 1))
+        FROM rare r
+        JOIN tally t ON t.n < LEN(r.Token)
+    )
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT DISTINCT 'NAM-009', tk.FullName, NULL,
+           N'This name contains "' + w.Token + N'", and swapping two of its letters gives "' +
+           est.Token + N'", which the rest of the database uses ' + CAST(est.Uses AS nvarchar(10)) + N' times.',
+           N'"' + w.Token + N'" appears ' + CAST(w.Uses AS nvarchar(10)) + N' time(s) in this database; "' +
+           est.Token + N'" appears ' + CAST(est.Uses AS nvarchar(10)) + N'.',
+           N'Almost certainly meant to be the same word as everywhere else. It is worth fixing not ' +
+           N'because the spelling is wrong but because the inconsistency is: autocomplete stops ' +
+           N'offering the right name, a query written from memory fails for a reason that looks ' +
+           N'like a data problem, and everyone who touches the table has to remember the one ' +
+           N'exception for ever. Renaming a column is a breaking change, so it goes with the next ' +
+           N'release of whatever reads it rather than on its own.'
+    FROM swapped w
+    JOIN #TokenUse est ON est.Token = w.Candidate
+                      AND est.Uses >= @SpellingMinUses
+                      AND LEN(est.Token) >= 5
+    JOIN #Token tk ON tk.Token = w.Token
+    WHERE w.Candidate <> w.Token;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-009', ERROR_MESSAGE());
+END CATCH
+
+-- NAM-010  A word the database spells wrong CONSISTENTLY, which NAM-009 cannot see because there
+-- is nothing to disagree with it. A short, deliberately dull list: every entry is a misspelling
+-- that genuinely turns up in column names, and none of them is a plausible abbreviation.
+BEGIN TRY
+    INSERT #Finding (CheckCode, ObjectName, RowsForScale, Detail, Evidence, Recommendation)
+    SELECT DISTINCT 'NAM-010', tk.FullName, NULL,
+           N'This name contains "' + tk.Token + N'", which is usually spelt "' + m.Correct + N'".',
+           N'"' + tk.Token + N'" appears ' + CAST(u.Uses AS nvarchar(10)) + N' time(s) in this database.',
+           N'Worth knowing rather than worth an emergency. A misspelling that is used consistently ' +
+           N'costs far less than one that is not, because at least everybody learns the same wrong ' +
+           N'word - which is also why it survives for years. The cost is paid by every new person, ' +
+           N'and by anything generating code from the schema. Change it when the table is next ' +
+           N'touched for another reason.'
+    FROM #Token tk
+    JOIN #TokenUse u ON u.Token = tk.Token
+    JOIN (VALUES
+        (N'adress', N'address'), (N'adresses', N'addresses'), (N'acount', N'account'),
+        (N'accomodation', N'accommodation'), (N'aquire', N'acquire'), (N'avaliable', N'available'),
+        (N'availible', N'available'), (N'calender', N'calendar'), (N'catagory', N'category'),
+        (N'comitted', N'committed'), (N'contnet', N'content'), (N'curent', N'current'),
+        (N'custmer', N'customer'), (N'defualt', N'default'), (N'definate', N'definite'),
+        (N'desciption', N'description'), (N'discription', N'description'), (N'dicount', N'discount'),
+        (N'enviroment', N'environment'), (N'existance', N'existence'), (N'exsting', N'existing'),
+        (N'heigth', N'height'), (N'identifer', N'identifier'), (N'indentifier', N'identifier'),
+        (N'invioce', N'invoice'), (N'invoce', N'invoice'), (N'lenght', N'length'),
+        (N'maintainance', N'maintenance'), (N'maintenence', N'maintenance'), (N'managment', N'management'),
+        (N'messege', N'message'), (N'occured', N'occurred'), (N'occurence', N'occurrence'),
+        (N'paymnet', N'payment'), (N'permision', N'permission'), (N'priviledge', N'privilege'),
+        (N'proccess', N'process'), (N'prodcut', N'product'), (N'quanity', N'quantity'),
+        (N'quantitiy', N'quantity'), (N'recieve', N'receive'), (N'recieved', N'received'),
+        (N'reccomend', N'recommend'), (N'refered', N'referred'), (N'refernce', N'reference'),
+        (N'referece', N'reference'), (N'registor', N'register'), (N'reponse', N'response'),
+        (N'reqest', N'request'), (N'sucess', N'success'), (N'succesful', N'successful'),
+        (N'sucessful', N'successful'), (N'seperate', N'separate'), (N'similiar', N'similar'),
+        (N'statment', N'statement'), (N'temprary', N'temporary'), (N'tempory', N'temporary'),
+        (N'tranaction', N'transaction'), (N'transction', N'transaction'), (N'updatd', N'updated'),
+        (N'widht', N'width'), (N'recipt', N'receipt'), (N'adddress', N'address'),
+        (N'buisness', N'business'), (N'bussiness', N'business'), (N'cheque_numer', N'cheque_number'),
+        (N'numer', N'number'), (N'ammount', N'amount'), (N'amont', N'amount')
+    ) m (Wrong, Correct) ON m.Wrong = tk.Token;
+END TRY
+BEGIN CATCH
+    INSERT #NotChecked (CheckCode, Reason) VALUES ('NAM-010', ERROR_MESSAGE());
 END CATCH
 
 -- ============================================================= LEFTOVERS ====
@@ -2341,7 +2596,8 @@ BEGIN TRY
     JOIN sys.schemas s     ON s.schema_id = o.schema_id
     JOIN sys.sql_modules m ON m.object_id = o.object_id
     WHERE o.is_ms_shipped = 0
-      AND o.type IN ('P', 'V', 'FN', 'IF', 'TF', 'TR');
+      AND o.type IN ('P', 'V', 'FN', 'IF', 'TF', 'TR')
+      AND NOT EXISTS (SELECT 1 FROM #Excluded e WHERE e.object_id = o.object_id);
 END TRY
 BEGIN CATCH
     INSERT #NotChecked (CheckCode, Reason)
@@ -2825,6 +3081,10 @@ SELECT  [Health check]      = N'Azure SQL Database - database design review',
         [Usage counters]    = @CounterNote,
         [Indexes measured]  = CAST(@PhysDone AS nvarchar(10)) + N' of ' + CAST(@PhysWanted AS nvarchar(10)) +
                               N' (' + @PhysicalStatsMode + N')',
+        [Excluded]          = CAST((SELECT COUNT(*) FROM #Excluded) AS nvarchar(10)) +
+                              N' object(s) deliberately not looked at' +
+                              CASE WHEN (SELECT COUNT(*) FROM #Excluded) = 0 THEN N''
+                                   ELSE N' - see the not-checked grid for what and why' END,
         [Score out of 100]  = @Score,
         [Band]              = @Band,
         [Deduction]         = @Deduction,

@@ -67,6 +67,7 @@ $expected = @(
     'TYP-008', 'TYP-009', 'TYP-010', 'TYP-011', 'TYP-012', 'TYP-013', 'TYP-014',
     'TYP-015', 'TYP-016', 'TYP-017',
     'NAM-001', 'NAM-002', 'NAM-003', 'NAM-004', 'NAM-005', 'NAM-006', 'NAM-007', 'NAM-008',
+    'NAM-009', 'NAM-010',
     'OLD-001', 'OLD-002', 'OLD-003', 'OLD-004', 'OLD-005',
     'COD-001', 'COD-002', 'COD-003', 'COD-004', 'COD-005',
     'COD-006', 'COD-007', 'COD-008', 'COD-009', 'COD-010', 'COD-011',
@@ -182,12 +183,53 @@ if ($falseAlarms.Count) {
     Write-Host "  PASS  nothing reported against dbo.Control or dbo.ControlChild" -ForegroundColor Green
 }
 
-if ($notRun.Rows.Count) {
+# The not-checked grid holds two different things: a check that COULD not run, which is a
+# failure here, and an object deliberately left out, which is the exclusion feature working and
+# is reported in the same place so that it cannot hide.
+$couldNotRun = @($notRun | Where-Object { $_['Check'] -ne '(excluded)' })
+$excludedSay = @($notRun | Where-Object { $_['Check'] -eq '(excluded)' })
+if ($couldNotRun.Count) {
     $fail = $true
     Write-Host "  FAIL  checks that could not run:" -ForegroundColor Red
-    $notRun | ForEach-Object { Write-Host ("          {0}  {1}" -f $_['Check'], $_['Why it could not be checked']) -ForegroundColor Red }
+    $couldNotRun | ForEach-Object { Write-Host ("          {0}  {1}" -f $_['Check'], $_['Why it could not be checked']) -ForegroundColor Red }
 } else {
     Write-Host "  PASS  every check ran" -ForegroundColor Green
+}
+
+# --------------------------------------------------------------------------------------------
+# Other people's objects. The fixture's copies of Ola Hallengren, the First Responder Kit and
+# Entity Framework are deliberately dreadful - heaps, no keys, nvarchar(max), sp_ names, SELECT *
+# and NOLOCK - so if the exclusion ever stops working this goes from silence to a page of
+# findings nobody can act on. Each tool must also be NAMED, because an exclusion that hides
+# itself is indistinguishable from a database with nothing wrong.
+# --------------------------------------------------------------------------------------------
+$theirs = @($findings | Where-Object { $_['Object'] -match '\[dba\]|sp_Blitz|BlitzCache|__EFMigrationsHistory|\[Queue\]|IndexOptimize|CommandLog' })
+if ($theirs.Count) {
+    $fail = $true
+    Write-Host "  FAIL  reported on objects that were supposed to be excluded:" -ForegroundColor Red
+    $theirs | Select-Object -First 8 | ForEach-Object { Write-Host ("          {0}  {1}" -f $_['Check'], $_['Object']) -ForegroundColor Red }
+} else {
+    Write-Host "  PASS  nothing said about the third-party objects in the fixture" -ForegroundColor Green
+}
+
+$named = ($excludedSay | ForEach-Object { [string]$_['Why it could not be checked'] }) -join ' '
+$wantNamed = @('Ola Hallengren', 'First Responder Kit', 'Entity Framework')
+$notNamed = @($wantNamed | Where-Object { $named -notmatch [regex]::Escape($_) })
+if ($notNamed.Count) {
+    $fail = $true
+    Write-Host "  FAIL  excluded without saying so: $($notNamed -join ', ')" -ForegroundColor Red
+} else {
+    Write-Host "  PASS  every exclusion names the tool it belongs to, and counts it" -ForegroundColor Green
+}
+
+# The spelling control. tbl_cnt is a deliberate abbreviation and must never be reported: if the
+# spelling checks ever start guessing at short names, this is what catches it.
+$abbrev = @($findings | Where-Object { $_['Check'] -in 'NAM-009', 'NAM-010' -and $_['Object'] -match 'tbl_cnt' })
+if ($abbrev.Count) {
+    $fail = $true
+    Write-Host "  FAIL  the spelling checks flagged tbl_cnt, which is an abbreviation" -ForegroundColor Red
+} else {
+    Write-Host "  PASS  the spelling checks left the abbreviation alone" -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------------------------------------

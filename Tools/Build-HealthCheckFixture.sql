@@ -655,6 +655,92 @@ CREATE TABLE dbo.AbandonedFeature (
 GO
 
 -- ---------------------------------------------------------------------------
+-- Other people's objects, made DELIBERATELY AWFUL.
+--
+-- Every table below is a heap with no primary key and an nvarchar(max) column,
+-- and every procedure is an sp_ with a SELECT * and no SET NOCOUNT ON. If the
+-- health check looked at them it would have a great deal to say. The whole
+-- point is that it must say NOTHING: they belong to Ola Hallengren's
+-- maintenance solution, the First Responder Kit and Entity Framework, and
+-- nobody running this report can do anything about any of it.
+--
+-- CommandLog, sp_Blitz and __EFMigrationsHistory are the signature objects the
+-- script looks for before it excludes anything, so a database that merely has
+-- a table called Queue is not quietly stripped of it.
+-- ---------------------------------------------------------------------------
+CREATE SCHEMA dba;
+GO
+CREATE TABLE dba.CommandLog (
+    ID           int NOT NULL,
+    DatabaseName nvarchar(max) NULL,
+    CommandType  varchar(60) NULL,
+    ErrorNumber  int NULL
+);
+CREATE TABLE dba.Queue (
+    QueueID      int NULL,
+    SchemaName   nvarchar(max) NULL,
+    ObjectName   nvarchar(max) NULL
+);
+GO
+CREATE PROCEDURE dba.IndexOptimize AS
+BEGIN
+    SELECT * FROM dba.CommandLog WITH (NOLOCK);
+END
+GO
+CREATE PROCEDURE dbo.sp_Blitz AS
+BEGIN
+    SELECT * FROM dba.CommandLog WITH (NOLOCK);
+END
+GO
+CREATE PROCEDURE dbo.sp_BlitzIndex AS
+BEGIN
+    SELECT * FROM dba.Queue;
+END
+GO
+CREATE TABLE dbo.BlitzCache (
+    ID          int NULL,
+    QueryText   nvarchar(max) NULL,
+    QueryPlan   nvarchar(max) NULL
+);
+GO
+CREATE TABLE dbo.__EFMigrationsHistory (
+    MigrationId    nvarchar(150) NOT NULL,
+    ProductVersion nvarchar(32)  NOT NULL
+);
+GO
+INSERT dba.CommandLog (ID, DatabaseName, CommandType)
+SELECT TOP (1500) 1, N'x', 'y' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+GO
+
+-- ---------------------------------------------------------------------------
+-- Spelling.
+--   NAM-009  "csutomer" is one swapped pair away from "customer", which these
+--            tables use many times over. Measured against the database itself,
+--            so no dictionary is involved and no abbreviation is at risk.
+--   NAM-010  "adress" is on the short list of misspellings that actually turn
+--            up in column names. It is spelt wrong consistently, so NAM-009
+--            has nothing to compare it against and would never see it.
+-- tbl_cnt is here as the control: it must NOT be reported. It is a deliberate
+-- abbreviation, and every token in it is under five characters.
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbo.CustomerOrder (
+    CustomerOrderId   int IDENTITY(1,1) NOT NULL CONSTRAINT PK_CustomerOrder PRIMARY KEY CLUSTERED,
+    CustomerId        int NOT NULL,
+    CustomerName      nvarchar(100) NOT NULL,
+    CustomerReference varchar(50) NULL,
+    CustomerStatus    varchar(20) NULL
+);
+GO
+CREATE TABLE dbo.CustomerNote (
+    CustomerNoteId  int IDENTITY(1,1) NOT NULL CONSTRAINT PK_CustomerNote PRIMARY KEY CLUSTERED,
+    CustomerId      int NOT NULL,
+    CsutomerComment nvarchar(200) NULL,   -- NAM-009
+    DeliveryAdress  nvarchar(200) NULL,   -- NAM-010
+    tbl_cnt         int NULL              -- the control: an abbreviation, never reported
+);
+GO
+
+-- ---------------------------------------------------------------------------
 -- Make the database look USED, not merely new.
 --
 -- Without this every index in the fixture has been written to and never read,

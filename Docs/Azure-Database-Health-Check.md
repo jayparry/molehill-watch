@@ -67,10 +67,62 @@ confirm it on the first database we are pointed at.
 | **Indexing** | Duplicate indexes, indexes made redundant by a wider one, indexes written to but never read, what SQL Server says is missing, fill factors giving away space, indexes splitting pages |
 | **Keys** | GUID keys, what they cost here in bytes and in page splits, and the fill factor question that follows |
 | **Data types** | Deprecated types, money held in float, unbounded columns, fixed-width padding, collations that disagree with each other, and widths nobody chose |
-| **Naming** | Reserved words, names that cannot be written without brackets, `sp_` procedures, constraints SQL Server had to name itself, invisible characters |
+| **Naming** | Reserved words, names that cannot be written without brackets, `sp_` procedures, constraints SQL Server had to name itself, invisible characters, and names that disagree by a letter with the spelling used everywhere else |
 | **Leftovers** | Tables whose names say backup or copy, two tables with identical columns, empty tables, tables written to but never read, empty schemas |
 | **Code** | `SELECT *`, scalar functions that cannot be inlined, multi-statement table functions, cursors, `NOLOCK`, dynamic SQL built by concatenation, views stacked on views, modules referring to objects that no longer exist |
 | **Settings** | Compatibility level, scoped configurations changed from default, automatic statistics, Query Store, stale statistics, large uncompressed tables |
+
+## Leaving things out
+
+A real database is full of objects that are nobody's to change: a maintenance solution, a
+diagnostic kit, a migrations table, whatever change data capture put there. Reporting on them is
+worse than useless, because forty findings about somebody else's schema bury the four about yours.
+
+Three ways to say so, in increasing order of bluntness.
+
+- **A schema.** `@ExcludeSchemas` takes a comma-separated list. `cdc`, `tSQLt` and `HangFire` are
+  excluded out of the box; add your own, `dba` being the usual one.
+- **A pattern.** `@ExcludePatterns` takes `LIKE` patterns matched against `schema.object`, so
+  `dba.%` skips a schema's worth, `%\_CT` a naming family, and `__EFMigrationsHistory` one table.
+- **Recognising the tool.** `@ExcludeKnownTools` is on by default and knows the usual suspects:
+  Ola Hallengren's maintenance solution, the First Responder Kit, `sp_WhoIsActive`, Entity
+  Framework migrations, DbUp, FluentMigrator, Quartz, replication, change tracking, SSMS diagrams
+  and more.
+
+That last one only acts when the tool's **signature object** is actually present. A table called
+`Queue` is Ola Hallengren's only if `CommandLog` is there too; otherwise it is yours and is
+reviewed like anything else. Without that check, excluding by name alone would quietly hide an
+application's own table for sharing a name with somebody's utility.
+
+**Everything left out is counted and named**, in the same grid as the checks that could not run,
+with examples. An exclusion that hides itself is indistinguishable from a database with nothing
+wrong, which is the one thing this report must never be. If you disagree with something being
+excluded, you can see that it was.
+
+## Spelling, and what the check will not do
+
+Two of the naming checks look at how words in object names are spelt, and both are written to be
+quiet rather than thorough.
+
+The first **measures the database against itself**. It splits every table and column name into
+words, counts how often each one appears, and reports a rare word that is one swapped pair of
+letters away from a word the database uses everywhere else: `CsutomerComment` among eighteen other
+`Customer` columns. There is no dictionary and no assumption about English. A name is only odd if
+the schema as a whole disagrees with it, and the report says how many times each spelling appears
+so you can judge it.
+
+The second is **a short list of misspellings that genuinely turn up in column names** - `adress`,
+`recieve`, `seperate`, `quanity` - for the case where a word is spelt the same wrong way
+throughout and the first check therefore has nothing to compare it against.
+
+**What neither will do is guess at abbreviations.** Any word shorter than five characters is
+ignored outright, so `tbl_cnt`, `qty`, `amt` and `desc` are never considered, and a deliberate
+shortening has nothing in the schema to disagree with it in any case.
+
+Both are reported as what they are: a consistency problem in the schema. A column whose name
+differs by one letter from the one used everywhere else costs everybody autocomplete, and makes a
+query written from memory fail in a way that reads like a data problem. That is true regardless of
+how the name came to be that way, and the report does not speculate about it.
 
 ## What you get back
 
