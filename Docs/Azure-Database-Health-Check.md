@@ -212,10 +212,12 @@ the same scores. The test suite asserts exactly that, by running both and compar
 between the heading and the footer byte for byte. A brand that could quietly alter a finding would
 be a liability rather than a feature.
 
-Either way the report says on its face that Molehill Data Services prepared it, and carries the
-company registration in the footer. The `landc` version is headed **prepared for L&C by Molehill
-Data Services**. It sets the mark in type from L&C's own published colours rather than embedding a
-logo, and fetches nothing from anybody's servers: the file stays self-contained.
+The `molehill` version says on its face that Molehill Data Services prepared it and carries the
+company registration in the footer. The `landc` version carries no attribution at all: no supplier
+name, no contact address and no company registration. You paid for the review, so it is yours to
+re-run and to file, and it reads as a corporate document about one database rather than as a
+supplier's letter. It sets the mark in type from L&C's own published colours rather than embedding
+a logo, and fetches nothing from anybody's servers: the file stays self-contained.
 
 ## The optional data sampling mode
 

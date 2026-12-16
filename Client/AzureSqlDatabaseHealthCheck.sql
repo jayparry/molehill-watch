@@ -1,4 +1,4 @@
-/*
+﻿/*
 ===============================================================================
  Molehill Data Services - Azure SQL Database health check
  Database design review                                        Version 0.1.0
@@ -40,8 +40,10 @@
    document a client gets from us. 'landc' is the L&C house style, for a
    review that is going to live in their own documentation. It changes the
    palette, the type and the heading and NOTHING ELSE: same findings, same
-   order, same wording, same scores, and either way the report says on its
-   face that Molehill prepared it.
+   order, same wording, same scores. The 'landc' report carries no
+   attribution of any kind - no supplier name, no contact address, no
+   company registration - because it was paid for and is theirs to re-run
+   and to file.
 
  WHAT IT NEEDS
    VIEW DATABASE STATE and VIEW DEFINITION in this database. That is all, and
@@ -117,8 +119,9 @@ DECLARE @Brand varchar(20) = 'molehill';
                                     -- document the client gets from us. 'landc' is the L&C house
                                     -- style, for a review delivered into their own documentation.
                                     -- It changes the palette, the type and the heading only: the
-                                    -- findings, the wording and the attribution are identical, and
-                                    -- every version says on its face who prepared it.
+                                    -- findings, the order, the wording and the scores are
+                                    -- identical. 'landc' also drops the attribution entirely, so
+                                    -- it reads as a corporate document about one database.
 DECLARE @RunAnyway bit = 0;         -- TESTING ONLY. 1 runs this on a non-Azure instance. The
                                     -- Azure-specific checks are then skipped, not guessed.
 
@@ -3227,7 +3230,7 @@ BEGIN
     -- ------------------------------------------------------------------ the house style ----
     -- The document is written once and the palette is swapped in, so a second brand is a list of
     -- colours rather than a second copy of the report. Everything that carries meaning - the
-    -- findings, their wording, their order, the caveats and who prepared it - is the same in both.
+    -- findings, their wording, their order and the caveats - is the same in both.
     --
     -- The L&C values are their own published design tokens, read off www.landc.co.uk: plum
     -- #570554, fuschia #FF0096, putty #F5F2EB, black #191919, lavender grey #E8E8F7, forest
@@ -3236,9 +3239,10 @@ BEGIN
     -- which has no equivalent at all in a palette with no warning state. Youth is their heading
     -- face and is licensed, so it is asked for first and falls back to Poppins, which is not.
     --
-    -- No logo is embedded and nothing is fetched from their servers. The mark is set in type, and
-    -- the report says it was prepared FOR L&C BY Molehill in both the heading and the footer: this
-    -- is our review in their house style, not a document pretending to be theirs.
+    -- No logo is embedded and nothing is fetched from their servers: the mark is set in type and
+    -- the file stays self-contained. The L&C report carries no attribution at all - no supplier
+    -- name, no contact address, no company registration - because it was paid for and is theirs
+    -- to re-run and to file. The Molehill version keeps all of that, and is the default.
     DECLARE @cPaper     varchar(30), @cInk       varchar(30), @cOnInk   varchar(30),
             @cTag       varchar(30), @cHeroMuted varchar(30), @cAccent  varchar(30),
             @cOnAccent  varchar(30), @cCard      varchar(30), @cRule    varchar(30),
@@ -3248,7 +3252,7 @@ BEGIN
             @cOnGreen   varchar(30), @cRad       varchar(10), @cRadSm   varchar(10),
             @cFont      nvarchar(120), @cHeadFont nvarchar(120);
     DECLARE @BrandName nvarchar(200), @BrandTag nvarchar(400), @FootLead nvarchar(400),
-            @FileLead  nvarchar(60);
+            @FootTail  nvarchar(400), @FileLead nvarchar(60);
 
     IF @Brand = 'landc'
     BEGIN
@@ -3264,8 +3268,9 @@ BEGIN
                @cFont  = N'Poppins,"Segoe UI",Arial,sans-serif',
                @cHeadFont = N'Youth,Poppins,"Segoe UI",Arial,sans-serif',
                @BrandName = N'L<span class="amp">&amp;</span>C',
-               @BrandTag  = N'Prepared for L&amp;C by Molehill Data Services',
-               @FootLead  = N'Prepared for L&amp;C by Molehill Data Services &#183; james.parry@molehilldataservices.com',
+               @BrandTag  = N'',
+               @FootLead  = N'',
+               @FootTail  = N'',
                @FileLead  = N'LandC-database-review-';
     END
     ELSE
@@ -3284,6 +3289,8 @@ BEGIN
                @BrandName = N'Molehill Data Services',
                @BrandTag  = N'Catching molehills before they&#39;re mountains',
                @FootLead  = N'Molehill Data Services &#183; james.parry@molehilldataservices.com',
+               @FootTail  = N' Molehill Data Services Ltd is a company registered in England and ' +
+                            N'Wales, number 17219913.',
                @FileLead  = N'Molehill-database-review-';
     END
 
@@ -3367,8 +3374,9 @@ N'<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Database design review - ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</title><style>' + @Css + N'</style></head><body><div class="wrap">
 <div class="hero">
-  <div class="brand">' + @BrandName + N'</div>
-  <div class="tag">' + @BrandTag + N'</div>
+  <div class="brand">' + @BrandName + N'</div>'
+  + CASE WHEN @BrandTag = N'' THEN N'' ELSE N'
+  <div class="tag">' + @BrandTag + N'</div>' END + N'
   <h1>Database design review: ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N'</h1>
   <div class="meta">' + @NowText + N' &#183; '
   + CASE WHEN @IsAzureDb = 1 THEN N'Azure SQL Database' ELSE N'NOT Azure - Azure-only checks skipped' END
@@ -3474,9 +3482,9 @@ and anything that could be read from the catalog instead of from text was.</div>
 runs nothing it suggests. Where a statement is shown, it is a starting point for your own staff to
 read, test and decide on.</div>
 
-<div class="foot">' + @FootLead + N'<br />
-Database design review of ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N', ' + @NowText +
-N'. Molehill Data Services Ltd is a company registered in England and Wales, number 17219913.</div>
+<div class="foot">' + CASE WHEN @FootLead = N'' THEN N'' ELSE @FootLead + N'<br />' END + N'
+Database design review of ' + REPLACE(DB_NAME(), N'&', N'&amp;') + N', ' + @NowText + N'.' +
+@FootTail + N'</div>
 </div></body></html>';
 
     -- One NULL anywhere in that concatenation makes the whole document NULL, and a 200 KB
@@ -3487,9 +3495,11 @@ N'. Molehill Data Services Ltd is a company registered in England and Wales, num
                  N'<title>Database design review</title></head><body>' +
                  N'<h1>The report could not be built</h1><p>Something in this script produced NULL ' +
                  N'while the document was being assembled, which discards all of it. The findings ' +
-                 N'themselves are intact in the result grids. Please send this line to Molehill ' +
-                 N'Data Services: the review of ' + ISNULL(DB_NAME(), N'(unknown)') + N' built a ' +
-                 N'NULL report.</p></body></html>';
+                 N'themselves are intact in the result grids. ' +
+                 CASE WHEN @Brand = 'landc' THEN N'The' ELSE
+                      N'Please send this line to Molehill Data Services: the' END +
+                 N' review of ' + ISNULL(DB_NAME(), N'(unknown)') + N' built a NULL report.' +
+                 N'</p></body></html>';
 
     SELECT  [HTML report]  = @H,
             [Characters]   = LEN(@H),

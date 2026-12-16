@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 
 <#
 .SYNOPSIS
@@ -65,8 +65,9 @@
 
 .PARAMETER Brand
     Which house style the report is dressed in: 'molehill' (default) or 'landc'. It changes the
-    palette, the type and the heading. The findings, the wording and the attribution are the same
-    in both, and either way the report says on its face that Molehill prepared it.
+    palette, the type and the heading. The findings, their order, their wording and the scores are
+    identical in both. 'landc' also carries no attribution at all - no supplier name, no contact
+    address, no company registration - so it reads as a corporate document about one database.
 
 .PARAMETER Set
     Any other setting from the SETTINGS block at the top of the review script, as a hashtable.
@@ -357,7 +358,8 @@ if ($EntraUser -and $mode -eq 'EntraPassword') {
 }
 $conn = New-MolehillSqlConnection -ServerName $Server -DatabaseName $Database -Mode $mode `
             -Credential $SqlCredential -Token $AccessToken -Identity $EntraUser `
-            -AppName 'Molehill database design review'
+            -AppName $(if ($Brand -eq 'landc') { 'Database design review' }
+                       else { 'Molehill database design review' })
 
 Write-Host "Reviewing [$Database] on $Server, signing in as $mode ..." -ForegroundColor Cyan
 if ($mode -eq 'EntraInteractive') { Write-Host '  A browser will open for sign-in.' -ForegroundColor DarkGray }

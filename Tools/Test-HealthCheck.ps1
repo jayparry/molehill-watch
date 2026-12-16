@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 
 <#
 .SYNOPSIS
@@ -302,8 +302,9 @@ if ($leaked.Count) {
 # their own documentation, and the whole promise of that is that ONLY the dress changes. So this
 # asserts the document between the heading and the footer is byte for byte the same as the one
 # above, that the palette really did swap, that no $token$ was left unresolved in the stylesheet,
-# and that it still says on its face who prepared it. A brand that could quietly change a finding
-# would be a liability rather than a feature.
+# and that the L&C one names nobody. The L&C report is delivered to be re-run and filed by them, so
+# a supplier name, a contact address or a company registration leaking into it is a defect. A brand
+# that could quietly change a finding would be a liability rather than a feature.
 # ---------------------------------------------------------------------------------------------
 function Get-ReviewHtml {
     param([string] $BrandValue)
@@ -350,10 +351,24 @@ if (-not $plain -or -not $dress) {
         if ($plain -notmatch [regex]::Escape($c)) { $brandProblems += "the Molehill report has lost its own colour $c" }
     }
 
-    # whoever it is dressed for, it has to say who wrote it
-    if ($dress -notmatch 'Molehill Data Services')  { $brandProblems += 'the L&C report does not say who prepared it' }
-    if ($dress -notmatch 'number 17219913')         { $brandProblems += 'the L&C report has lost the company registration' }
-    if ($dress -notmatch 'Prepared for L&amp;C')    { $brandProblems += 'the L&C report does not say who it was prepared for' }
+    # the L&C report names nobody. Checked as phrases rather than the bare word, because the
+    # fixture database is itself called MolehillHealthCheckFixture and that name is in the report.
+    foreach ($ours in 'Molehill Data Services', 'molehilldataservices', '17219913', 'Prepared for',
+                      'Catching molehills', 'jay@', 'james.parry') {
+        if ($dress -match [regex]::Escape($ours)) {
+            $brandProblems += "the L&C report still carries '$ours'"
+        }
+    }
+    # and an empty tagline must not leave an empty div behind
+    if ($dress -match '<div class="tag"></div>') { $brandProblems += 'the L&C hero has an empty tagline div' }
+    if ($dress -match '<br />\s*?
+?Database design review of') { $brandProblems += 'the L&C footer has a stray line break where the attribution was' }
+
+    # the Molehill report keeps every word of its own attribution
+    if ($plain -notmatch 'Molehill Data Services')  { $brandProblems += 'the Molehill report does not say who prepared it' }
+    if ($plain -notmatch 'number 17219913')         { $brandProblems += 'the Molehill report has lost the company registration' }
+    if ($plain -notmatch [regex]::Escape('james.parry@molehilldataservices.com')) { $brandProblems += 'the Molehill report has lost its contact address' }
+    if ($plain -notmatch 'Catching molehills')      { $brandProblems += 'the Molehill report has lost its tagline' }
 
     # a typo in the setting must fall back, not ship a report with no colours in it
     if (-not $typo)                                 { $brandProblems += 'an unknown house style stopped the review' }
@@ -365,7 +380,7 @@ if ($brandProblems.Count) {
     Write-Host '  FAIL  the house styles are not interchangeable:' -ForegroundColor Red
     $brandProblems | ForEach-Object { Write-Host "          $_" -ForegroundColor Red }
 } else {
-    Write-Host '  PASS  both house styles carry the same findings, and both say who wrote them' -ForegroundColor Green
+    Write-Host '  PASS  both house styles carry the same findings, and only ours is signed' -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------------------------------------
