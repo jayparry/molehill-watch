@@ -1,0 +1,4 @@
+"file_id","type_desc","name","size_mb","used_mb","max_mb","growth","is_percent_growth"
+"1","ROWS","data_0","10240.0","3634.3","131072.0","1310720","False"
+"2","LOG","log","1046528.0","1243.1","1048576.0","262144","False"
+"65537","FILESTREAM","XTP","0.0",,,"0","False"

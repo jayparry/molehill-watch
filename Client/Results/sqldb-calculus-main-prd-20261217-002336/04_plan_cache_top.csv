@@ -1,0 +1,415 @@
+"query_hash","executions","cpu_ms","duration_ms","logical_reads","physical_reads","first_cached","last_execution","object_name","query_text"
+"0x3B7C6449D5D7CDCD","2","55709","100994","716115","124154","2026-12-16 17:39:39.513","2026-12-16 18:30:19.133",,"INSERT #Sample (object_id, column_id, [Rows], NonNull, MaxLen, NonAscii)
+                EXEC sp_executesql @sSql, N'@o int', @o = @sObj"
+"0x8455F8FD8A0E2D9B","230","52778","55635","6937341","109","2026-12-16 11:59:42.403","2026-12-16 22:03:28.890","dbo.Dashboard_GetMyIntray","WITH UserTasks AS
+
+        (
+        SELECT
+            ut.Id AS TaskId,
+            ut.CaseId,
+            ut.ProcessStageTaskId,
+            ut.CreateDate,
+            ut.LastUpdatedDate,
+            ut.TaskPriority,
+            ut.Comments AS TaskComments,
+            ut.RescheduleByMortgageStageOption,
+                REPLACE(ut.CreatedByName, '@landc.co.uk', '') AS CreatedByName,
+            c.CurrentProcessStageId,
+            ps.Name AS ApplicationStage,
+            COALESCE(
+                    NULLIF(pst.Name, ''),
+                    NULLIF(ut.OptionalTaskName, ''),
+                    NULLIF(ut.Comments, '')
+            ) AS TaskName,
+            ut.AssignedTo,
+            COALESCE(
+                    NULLIF(LTRIM(RTRIM(ISNULL(assignedUser.FirstName, '') + ' ' + ISNULL(assignedUser.LastName, ''))), ''),
+                assignedUser.Username,
+                assignedUser.Email
+            ) AS AssignedToName,
+            ps.StageType,
+            CAST(0 AS BIT) AS IsFraudTask,
+
+            DATEADD(
+                SECOND,
+                DATEDIFF(SECOND, CAST('00:00:00' AS time), ISNULL(ut.DueAtTime, CAST('00:00:00' AS time))),
+                CASE
+                    WHEN ut.ManualDueDate IS NOT NULL
+                        THEN CAST(ut.ManualDueDate AS DATETIME)
+                    WHEN ut.CreateDate IS NOT NULL AND ut.DueDateInDays IS NOT NULL
+                        THEN dbo.AddWorkdays(CAST(ut.CreateDate AS DATE), ut.DueDateInDays)
+                    WHEN ut.CreateDate IS NOT NULL AND pst.DueDateInDays IS NOT NULL
+                        THEN dbo.AddWorkdays(CAST(ut.CreateDate AS DATE), pst.DueDateInDays)
+                    ELSE CAST(CAST(ut.CreateDate AS DATE) AS DATETIME)
+                END
+            ) AS DueDate
+
+        FROM UserTask ut
+            INNER JOIN [Case] c ON c.Id = ut.CaseId
+            LEFT JOIN AppUser assignedUser ON assignedUser.AppUserId = ut.AssignedTo
+            LEFT JOIN ProcessStage ps ON ps.Id = c.CurrentProcessStageId
+            LEFT JOIN ProcessStageTask pst ON pst.Id = ut.ProcessStageTaskId
+        WHERE
+            (
+                (@AssignedTo IS NULL AND ut.AssignedTo = @UserId)
+                    OR (@AssignedTo = -1 AND ut.AssignedTo IN (SELECT AppUserId FROM @MyTeamUsers))
+                    OR (@AssignedTo = 0 AND ut.AssignedTo IN (SELECT AppUserId FROM @AllowedAssignedUsers))
+                OR (@AssignedTo > 0 AND ut.AssignedTo = @AssignedTo)
+            )
+            AND ut.CompleteDate IS NULL
+            AND (ut.StartDate IS NULL OR ut.StartDate <= SYSUTCDATETIME())
+            AND (@CaseId IS NULL OR ut.CaseId = @CaseId)
+            AND (@ApplicationStage IS NULL OR ps.Name = @ApplicationStage)
+            AND (@TaskType IS NULL OR @TaskType = -1 OR ut.TaskType = @TaskType)
+
+            AND NOT
+            (
+                ut.TaskType = 0
+                AND ps.Name IN
+                (
+                        'N"
+"0xE5AC01E17F8ECC89","31","50477","99531","2337754","0","2026-12-16 12:20:50.423","2026-12-16 17:24:04.800",,"SELECT [s0].[Id0] AS [Id], [s0].[Title], [s0].[FirstName], [s0].[LastName], [s0].[Title0] AS [Title], [s0].[FirstName0] AS [FirstName], [s0].[LastName0] AS [LastName], [s0].[CaseType], [s0].[ApplicationWorkflowId], CASE
+    WHEN [a1].[AppUserId] IS NULL THEN N''
+    ELSE LTRIM(RTRIM(COALESCE([a1].[FirstName], N'') + N' ' + COALESCE([a1].[LastName], N'')))
+END AS [AdviserName], CASE
+    WHEN [a2].[AppUserId] IS NULL THEN N''
+    ELSE LTRIM(RTRIM(COALESCE([a2].[FirstName], N'') + N' ' + COALESCE([a2].[LastName], N'')))
+END AS [CaseManagerName], CASE
+    WHEN [p].[Id] IS NULL THEN N''
+    ELSE [p].[Name]
+END AS [CaseStatus]
+FROM (
+    SELECT [s].[ApplicationWorkflowId], [s].[CaseManagerId], [s].[CaseType], [s].[SalesConsultantId], [c3].[Id] AS [Id0], [c3].[CurrentProcessStageId], [c4].[FirstName], [c4].[LastName], [c4].[Title], [c5].[FirstName] AS [FirstName0], [c5].[LastName] AS [LastName0], [c5].[Title] AS [Title0]
+    FROM (
+        SELECT DISTINCT [c].[Id], [c].[ApplicationSubmittedById], [c].[ApplicationWorkflowId], [c].[BridgingLenderProductId], [c].[BrokerId], [c].[BusinessDevelopmentManagerId], [c].[CaseManagerId], [c].[CaseType], [c].[CreateDate], [c].[CreatedById], [c].[HasSubmittedDisclaimer], [c].[InsurerId], [c].[LenderId], [c].[LenderProductId], [c].[PackagerId], [c].[SalesConsultantId], [c].[SubscriptionId], [c].[UnderwritingAssistantId], [c].[UnderwritingManagerId]
+        FROM [CaseSearch] AS [c]
+        LEFT JOIN [CaseSearchLoanDetails] AS [c0] ON [c].[Id] = [c0].[Id]
+        LEFT JOIN [CaseSearchApplicant] AS [c1] ON [c].[Id] = [c1].[CaseId]
+        LEFT JOIN [CaseSearchPropertyAddress] AS [c2] ON [c].[Id] = [c2].[CaseId]
+        LEFT JOIN [ApplicantToCase] AS [a] ON [c].[Id] = [a].[CaseId]
+        LEFT JOIN [Applicant] AS [a0] ON [a].[ApplicantId] = [a0].[Id]
+        WHERE [c].[SubscriptionId] = @__subscriptionId_0 AND (([c0].[LendersReference] IS NOT NULL AND [c0].[LendersReference] NOT LIKE N'' AND LOWER(LTRIM(RTRIM([c0].[LendersReference]))) LIKE @__normalizedQueryLower_1_contains ESCAPE N'\') OR CASE
+            WHEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(COALESCE([c1].[Title], N'') + N' ' + COALESCE([c1].[FirstName], N'') + N' ' + COALESCE([c1].[LastName], N''))), N' ', N''), N'-', N''), N'''', N''), N'&', N''), N'/', N''), N',', N''), N'.', N'') <> N'' AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(COALESCE([c1].[Title], N'') + N' ' + COALESCE([c1].[FirstName], N'') + N' ' + COALESCE([c1].[LastName], N''))), N' ', N''), N'-', N''), N'''', N''), N'&', N''), N'/', N''), N',', N''), N'.', N'') LIKE @__normalizedQuery_2_contains ESCAPE N'\' THEN CAST(1 AS bit)
+            ELSE CAST(0 AS bit)
+        END = CAST(1 AS bit) OR CASE
+            WHEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(COALESCE([c2].[HouseNameOrNumber], N'') + N' ' + COALESCE([c2].[AddressLine1], N'') + N' ' + COALESCE([c2].[City], N'') + N' ' + COALESCE([c2]"
+"0x813B511859C5E90D","24116","50050","52875","17371954","113","2026-12-16 09:15:38.457","2026-12-17 00:06:30.950",,"SELECT [c].[Id], [c].[ActivityDate], [c].[AppUserId], [c].[BrokerVisible], [c].[CaseActivityLogType], [c].[CaseId], [c].[Category], [c].[ClientVisible], [c].[CreateDate], [c].[CreatedByName], [c].[ExternalReference], [c].[Information], [c].[LastUpdatedByName], [c].[LastUpdatedDate], [c].[ProcessStageId], [c].[SubscriptionId], [c].[TaskId], [c].[Type], [c].[UploadedFileId]
+FROM [CaseActivity] AS [c]
+WHERE [c].[CaseId] = @__p_0"
+"0xD3B4AFA3B3E77657","1776","26146","27440","1966944","0","2026-12-16 11:58:53.217","2026-12-16 22:03:29.593",,"SELECT COALESCE([u].[TaskPriority], 0) AS [TaskPriority], CASE
+    WHEN [a].[AppUserId] IS NOT NULL THEN [a].[Username]
+    ELSE N'System'
+END AS [Creator], CASE
+    WHEN [p].[Id] IS NOT NULL THEN [p].[Name]
+    ELSE [u].[Comments]
+END AS [Comments], [u].[Id], [u].[TaskPriority] AS [Priority], [c].[CaseType], [c].[Id] AS [CaseId]
+FROM [UserTask] AS [u]
+INNER JOIN [CaseSearch] AS [c] ON [u].[CaseId] = [c].[Id]
+LEFT JOIN [AppUser] AS [a] ON [u].[CreatorId] = [a].[AppUserId]
+LEFT JOIN [ProcessStageTask] AS [p] ON [u].[ProcessStageTaskId] = [p].[Id]
+LEFT JOIN [DIP] AS [d] ON [u].[CaseId] = [d].[CaseId]
+LEFT JOIN [Application] AS [a0] ON [u].[CaseId] = [a0].[CaseId]
+LEFT JOIN [Insurance] AS [i] ON [u].[CaseId] = [i].[CaseId]
+LEFT JOIN [Enquiry] AS [e] ON [u].[CaseId] = [e].[CaseId]
+LEFT JOIN [ClubRouteCase] AS [c0] ON [u].[CaseId] = [c0].[CaseId]
+LEFT JOIN [ProcessStageTask] AS [p0] ON [u].[ProcessStageTaskId] = [p0].[Id]
+WHERE [u].[SubscriptionId] = @__subscriptionId_0 AND [u].[AssignedTo] = @__userId_1 AND [u].[CompleteDate] IS NULL AND ([u].[StartDate] IS NULL OR [u].[StartDate] <= @__utcNow_2) AND CASE
+    WHEN [u].[ManualDueDate] IS NOT NULL THEN CASE
+        WHEN [u].[ManualDueDate] < @__today_3 OR ([u].[ManualDueDate] = @__today_3 AND (([u].[TaskType] = 2 AND [u].[OptionalTaskName] = N'NPW Recontact') OR COALESCE([u].[DueAtTime], '00:00:00') <= @__timeOfDay_4)) THEN CAST(1 AS bit)
+        ELSE CAST(0 AS bit)
+    END
+    WHEN @__utcNow_2 >= CASE
+        WHEN [u].[CreateDate] IS NOT NULL THEN CASE
+            WHEN [u].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [u].[DueDateInDays])
+            WHEN [p0].[Id] IS NOT NULL AND [p0].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [p0].[DueDateInDays])
+            ELSE [u].[CreateDate]
+        END
+        ELSE [u].[CreateDate]
+    END THEN CAST(1 AS bit)
+    ELSE CAST(0 AS bit)
+END = CAST(1 AS bit)
+ORDER BY [u].[TaskPriority] DESC, CASE
+    WHEN [u].[ManualDueDate] IS NOT NULL THEN [u].[ManualDueDate]
+    WHEN [u].[CreateDate] IS NOT NULL THEN CASE
+        WHEN [u].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [u].[DueDateInDays])
+        WHEN [p0].[Id] IS NOT NULL AND [p0].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [p0].[DueDateInDays])
+        ELSE [u].[CreateDate]
+    END
+    ELSE [u].[CreateDate]
+END
+OFFSET @__p_5 ROWS FETCH NEXT @__p_6 ROWS ONLY"
+"0x11E193CCCA2A807F","2","22528","39211","139924","58200","2026-12-16 17:39:45.600","2026-12-16 18:29:57.710",,"SELECT @o, v.ColId, COUNT_BIG(*), COUNT(v.Len), MAX(v.Len), MAX(v.NonAscii)FROM [dbo].[AuditLog2] AS tCROSS APPLY (VALUES (1, DATALENGTH(t.[Id]), 0), (2, DATALENGTH(t.[UserId]), 0), (3, DATALENGTH(t.[RecordId]), CASE WHEN t.[RecordId] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (4, DATALENGTH(t.[EventType]), 0), (5, DATALENGTH(t.[TableName]), CASE WHEN t.[TableName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (6, DATALENGTH(t.[ColumnName]), CASE WHEN t.[ColumnName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (7, DATALENGTH(t.[OldValue]), CASE WHEN t.[OldValue] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (8, DATALENGTH(t.[NewValue]), CASE WHEN t.[NewValue] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (9, DATALENGTH(t.[SubscriptionId]), 0), (10, DATALENGTH(t.[CreateDate]), 0), (11, DATALENGTH(t.[CaseId]), 0), (12, DATALENGTH(t.[Tab]), CASE WHEN t.[Tab] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END)) AS v(ColId, Len, NonAscii)GROUP BY v.ColId"
+"0x17E11EECC4DBDF8E","491","20784","21815","2320214","0","2026-12-16 09:20:10.873","2026-12-16 22:03:21.493",,"SELECT [u].[Id], [u].[ApplicationId], [u].[ChecklistItemId], [u].[ClubRouteCaseId], [u].[CompanyId], [u].[CreateDate], [u].[CreatedByName], [u].[DIPId], [u].[DocumentFolderId], [u].[EnquiryId], [u].[ExternalReference], [u].[FileBytes], [u].[FileLocation], [u].[InsuranceId], [u].[IsDeleted], [u].[LastRecoveryAttemptAtUtc], [u].[LastUpdatedByName], [u].[LastUpdatedDate], [u].[NetworkId], [u].[NotificationId], [u].[OriginalFilename], [u].[RecoveryAttemptCount], [u].[ScanProvider], [u].[ScanResultDetails], [u].[ScanStatus], [u].[ScannedAtUtc], [u].[SubscriptionId], [u].[UploadDate], [u].[UploadedToLender], [u].[UserDetailsId]
+FROM [UploadedFile] AS [u]
+LEFT JOIN [Application] AS [a] ON [u].[ApplicationId] = [a].[Id]
+LEFT JOIN [DIP] AS [d] ON [u].[DIPId] = [d].[Id]
+WHERE [u].[SubscriptionId] = @__subscriptionId_0 AND [u].[IsDeleted] = CAST(0 AS bit) AND ([a].[CaseId] = @__caseId_1 OR [d].[CaseId] = @__caseId_1)"
+"0x9A8F6CCB3F6C25F2","18119","15223","15231","291434","0","2026-12-16 10:56:03.850","2026-12-16 22:03:29.577",,"SELECT DISTINCT [a].[TypeId], [a].[Permission], [a].[Value]
+FROM [AppRoleProfile] AS [a]
+INNER JOIN [AppRole] AS [a0] ON [a].[RoleId] = [a0].[RoleId]
+INNER JOIN [AppRoleUser] AS [a1] ON [a].[RoleId] = [a1].[AppRoleId]
+INNER JOIN [AppUser] AS [a2] ON [a1].[AppUserId] = [a2].[AppUserId]
+WHERE [a].[SubscriptionId] = @__subscriptionId_0 AND [a2].[Email] = @__username_1 AND ([a2].[IsDeleted] <> CAST(1 AS bit) OR [a2].[IsDeleted] IS NULL) AND ([a0].[IsDeleted] <> CAST(1 AS bit) OR [a0].[IsDeleted] IS NULL)"
+"0xD2952EDCD888F6D4","77","12238","12895","107369","0","2026-12-16 09:23:06.143","2026-12-16 20:35:21.250",,"SELECT [a].[Id], [a].[AccountantName], [a].[AccountantQualifications], [a].[AccountsAvailable], [a].[AdverseCreditIssues], [a].[AlternativeEmailAddress], [a].[AmlResult], [a].[AnticipatedRetirementAge], [a].[ApplicantNotes], [a].[ApplicantRiskRating], [a].[ApplicantTitleId], [a].[ApplicantVulnerabilityId], [a].[BTLAreAllBTLsInUK], [a].[BTLOtherShareholdersOver25Percent], [a].[Bonus], [a].[BonusGuaranteed], [a].[BrokerVulnerbalilityDeclaration], [a].[BusinessPercentage], [a].[Click2CheckCreditReportNotes], [a].[ClientVulnerbalilityDeclaration], [a].[CompanyAddressId], [a].[CompanyDateOfIncorporation], [a].[CompanyStandardIndustrialClassificationOfEconomicActivitiesCode], [a].[CompanyType], [a].[ControllerOwnershipPercentage], [a].[ConvictionSentenceDetails], [a].[CorrespondanceAddressId], [a].[CountryOfBirth], [a].[CreateDate], [a].[CreatedByName], [a].[CreditScore], [a].[CustomerId], [a].[DateOfArrivalInUk], [a].[DateOfConviction], [a].[DateOfNameChange], [a].[DebtConsolidated], [a].[DeclinedForAMortgage], [a].[Dependants], [a].[DepentdantAges], [a].[DetailsAboutTheLiquidation], [a].[Dividends], [a].[DoTheDirectorsAndShareholdersHold60PercentOrMore], [a].[Dob], [a].[DoesAnotherCompanyControlSharesInTheCompany], [a].[DoesTheApplicantHaveADualNationality], [a].[DualNationality], [a].[EidCheckStatus], [a].[EidResolution], [a].[EidSearchId], [a].[EidWarnings], [a].[EmailAddress], [a].[EmployerName], [a].[EmploymentCommenced], [a].[EmploymentNotes], [a].[EmploymentStatus], [a].[EmploymentType], [a].[EverOwnedAPropertyInTheUK], [a].[ExperianCreditReportNotes], [a].[ExternalReference], [a].[FirstName], [a].[FurtherCreditChanges], [a].[Gender], [a].[GrossAnnualIncome], [a].[HadMortgageRefused], [a].[HasAdverseMediaOnProfile], [a].[HasApplicantEverBeenPartyToALimitedCompanyThatHasBeenLiquidated], [a].[HasArrears], [a].[HasBankruptcies], [a].[HasCommitmentPaymentsMissed], [a].[HasCriminalConvictions], [a].[HasDMPs], [a].[HasDependents], [a].[HasDiplomaticImmunity], [a].[HasDiplomaticStatus], [a].[HasExceededOverdraft], [a].[HasExistingSecuredLoans], [a].[HasHistoricAdverseCreditInTheLast6Years], [a].[HasIVAs], [a].[HasOccupants], [a].[HasPayDayLoans], [a].[HasPropertiesRepossessed], [a].[HasRegisteredCCJs], [a].[HasRegisteredDefaults], [a].[HasReturnedDirectDebits], [a].[HasUkFootprint], [a].[HasVehicles], [a].[HasWillsInPlace], [a].[HowLongHaveYouBeenBankingWithThem], [a].[HowLongHaveYouBeenBankingWithThemMonths], [a].[IdentifiesSelfAsVulnerable], [a].[IdentifiesSelfAsVulnerableNotes], [a].[Income], [a].[IncomeLikelyToReduce], [a].[IncomeSource], [a].[IncomeTaxBand], [a].[IndefiniteRightToReside], [a].[IsDeceased], [a].[IsFirstTimeBuyer], [a].[IsFirstTimeCommercialLandlord], [a].[IsFirstTimeLandlord], [a].[IsNewClient], [a].[IsPoliticallyExposedPerson], [a].[IsPrivateClient], [a].[IsRegisteredAddressTheSameAsCorrespondanceAddress], [a].[IsThisCompanyAnUltimateBeneficialOwner], [a].[KnownByAnotherNameInLast6Years], [a].[LastCreditSearchDate], [a].[LastName"
+"0x1D43BAD11E7EC598","4604","11191","11299","1445656","0","2026-12-16 09:15:38.460","2026-12-16 22:03:25.987",,"SELECT [a].[Id], [a].[CreateDate], [a].[CreatedByName], [a].[ExternalReference], [a].[LastUpdatedByName], [a].[LastUpdatedDate], [a].[Permission], [a].[RoleId], [a].[SubscriptionId], [a].[TypeId], [a].[Value]
+FROM [AppRoleProfile] AS [a]
+WHERE [a].[RoleId] = @__p_0"
+"0x967C1D2B2CD83AA3","4843","10425","10452","2633618","0","2026-12-16 10:55:11.523","2026-12-17 00:23:37.490",,"SELECT [c].[Id], [c].[AssignedToAppUserId], [a].[TeamManager_AppUserId] AS [TeamManagerAppUserId], [c].[CallTimeRequested], [c].[AllocationCallReminderCycleId]
+FROM [Case] AS [c]
+INNER JOIN [AppUser] AS [a] ON [c].[AssignedToAppUserId] = [a].[AppUserId]
+WHERE [c].[AllocationStatus] = 1 AND [c].[AssignedToAppUserId] IS NOT NULL AND [c].[AssignedToAppUserId] > 0 AND [c].[CallTimeRequested] IS NOT NULL AND [c].[CallTimeRequested] <= @__reminderCutoff_0 AND ((@__asOfUtc_1 >= DATEADD(minute, CAST(5.0E0 AS int), [c].[CallTimeRequested]) AND (
+    SELECT COUNT(*)
+    FROM [AllocationCallHistory] AS [a0]
+    WHERE [a0].[CaseId] = [c].[Id] AND [a0].[AllocationCallReminderCycleId] = [c].[AllocationCallReminderCycleId]) = 0 AND NOT EXISTS (
+    SELECT 1
+    FROM [UserTask] AS [u]
+    WHERE [u].[CaseId] = [c].[Id] AND [u].[AllocationCallReminderCycleId] = [c].[AllocationCallReminderCycleId] AND [u].[TaskType] = 2 AND [u].[OptionalTaskName] = N'Reminder - Contact ' + CONVERT(varchar(11), [c].[Id]) + N' Now')) OR (@__asOfUtc_1 >= DATEADD(minute, CAST(15.0E0 AS int), [c].[CallTimeRequested]) AND (
+    SELECT COUNT(*)
+    FROM [AllocationCallHistory] AS [a1]
+    WHERE [a1].[CaseId] = [c].[Id] AND [a1].[AllocationCallReminderCycleId] = [c].[AllocationCallReminderCycleId]) = 0 AND [a].[TeamManager_AppUserId] IS NOT NULL AND [a].[TeamManager_AppUserId] > 0 AND NOT EXISTS (
+    SELECT 1
+    FROM [UserTask] AS [u0]
+    WHERE [u0].[CaseId] = [c].[Id] AND [u0].[AllocationCallReminderCycleId] = [c].[AllocationCallReminderCycleId] AND [u0].[TaskType] = 2 AND [u0].[OptionalTaskName] = N'SLA Risk- No Call to customer yet. Chase Adviser')) OR (@__asOfUtc_1 >= DATEADD(minute, CAST(30.0E0 AS int), [c].[CallTimeRequested]) AND (
+    SELECT COUNT(*)
+    FROM [AllocationCallHistory] AS [a2]
+    WHERE [a2].[CaseId] = [c].[Id] AND [a2].[AllocationCallReminderCycleId] = [c].[AllocationCallReminderCycleId] AND [a2].[Answered] = CAST(1 AS bit)) = 0 AND (
+    SELECT COUNT(*)
+    FROM [AllocationCallHistory] AS [a3]
+    WHERE [a3].[CaseId] = [c].[Id] AND [a3].[AllocationCallReminderCycleId] = [c].[AllocationCallReminderCycleId] AND [a3].[Answered] = CAST(0 AS bit)) < 3 AND NOT EXISTS (
+    SELECT 1
+    FROM [UserTask] AS [u1]
+    WHERE [u1].[CaseId] = [c].[Id] AND [u1].[AllocationCallReminderCycleId] = [c].[AllocationCallReminderCycleId] AND [u1].[TaskType] = 2 AND [u1].[OptionalTaskName] = N'SLA Reminder ' + CONVERT(varchar(11), [c].[Id]) + N' - Attempt to Contact Customer 3 times in 1 hour')))"
+"0x54493DD4891D9275","30","8221","8283","445225","0","2026-12-16 09:31:00.300","2026-12-17 00:01:00.997",,"SELECT SYSUTCDATETIME() AS sample_time_utc,
+       @@SERVERNAME AS logical_server_name,
+       DB_NAME() AS database_name,
+       dso.database_id,
+       dso.elastic_pool_name,
+       rg.logical_database_guid AS logical_database_id,
+       rg.physical_database_guid AS physical_database_id,
+       CASE rg.replica_role
+            WHEN 0 THEN 'Primary'
+            WHEN 1 THEN 'HA secondary'
+            WHEN 2 THEN 'Geo-replication forwarder'
+            WHEN 3 THEN 'Named secondary'
+            ELSE NULL
+       END
+       AS replica_type,
+       TRY_CAST(DATABASEPROPERTYEX(DB_NAME(), 'ReplicaID') AS nvarchar(128)) AS replica_id,
+       CAST(SWITCHOFFSET(CONVERT(varchar(30), si.sqlserver_start_time, 121) + RIGHT(SYSDATETIMEOFFSET(), 6), '+00:00') AS datetime) AS database_engine_start_time_utc,
+       i.object_id,
+       i.index_id,
+       p.partition_number,
+       p.hobt_id,
+       p.columnstore_internal_rowset_type,
+       OBJECT_SCHEMA_NAME(i.object_id) AS schema_name,
+       OBJECT_NAME(i.object_id) AS object_name,
+       i.name AS index_name,
+       i.type_desc AS index_type,
+       IIF(p.columnstore_internal_rowset_type IS NULL, ic.key_columns, NULL) AS key_columns,
+       IIF(p.columnstore_internal_rowset_type IS NULL, ic.included_columns, NULL) AS included_columns,
+       IIF(p.columnstore_internal_rowset_type IS NULL, ic.columnstore_order_columns, NULL) AS columnstore_order_columns,
+       IIF(p.columnstore_internal_rowset_type IS NULL, ic.partitioning_column, NULL) AS partitioning_column,
+       i.is_unique,
+       i.ignore_dup_key,
+       i.is_primary_key,
+       i.is_unique_constraint,
+       i.fill_factor,
+       i.is_padded,
+       i.is_disabled,
+       i.allow_row_locks,
+       i.allow_page_locks,
+       i.has_filter,
+       i.filter_definition,
+       i.auto_created,
+       i.optimize_for_sequential_key,
+       p.partition_row_count,
+       p.partition_compression,
+       p.is_xml_compressed,
+       CAST(p.in_row_partition_size_mb AS decimal(19,6)) AS in_row_partition_size_mb,
+       CAST(p.row_overflow_partition_size_mb AS decimal(19,6)) AS row_overflow_partition_size_mb,
+       CAST(p.lob_partition_size_mb AS decimal(19,6)) lob_partition_size_mb,
+       ios.leaf_insert_count,
+       ios.leaf_delete_count,
+       ios.leaf_update_count,
+       ios.leaf_ghost_count,
+       ios.nonleaf_insert_count,
+       ios.nonleaf_delete_count,
+       ios.nonleaf_update_count,
+       ios.leaf_allocation_count,
+       ios.nonleaf_allocation_count,
+       ios.leaf_page_merge_count,
+       ios.nonleaf_page_merge_count,
+       ios.range_scan_count,
+       ios.singleton_lookup_count,
+       ios.forwarded_fetch_count,
+       ios.lob_fetch_in_pages,
+       ios.lob_fetch_in_bytes,
+       ios.row_overflow_fetch_in_pages,
+       ios.row_overflow_fetch_in_bytes,
+       ios.column_value_push_off_row_count,
+       ios.column_value_pull_in_row_count,
+       ios.row_lock_wait_count,
+       ios."
+"0x18252CA1C813C2AE","4861","7945","7947","114806","0","2026-12-16 10:55:11.510","2026-12-17 00:23:37.483",,"SELECT [a].[AppUserId], [a].[AgreementDate], [a].[AnnualReviewDate], [a].[ApprovalStatus], [a].[ApprovedCeasedDate], [a].[AuthorisationNotes], [a].[BMSConveyancing], [a].[BankAccountName], [a].[BankAccountNumber], [a].[BankAccountValidationId], [a].[BankSortCode], [a].[Box], [a].[BoxARHub], [a].[BoxDueDiligenceLink], [a].[Brand], [a].[BrokerAddress_Id], [a].[Commission], [a].[CompanyId], [a].[CompanyManager], [a].[ComplianceManager], [a].[Compliance_AnnualObservationReviewDate], [a].[Compliance_AnnualReviewDate], [a].[ConnectSystemsPassword], [a].[ConsumerCreditLicenseExpiryDate], [a].[ConsumerCreditLicenseNumber], [a].[ContactNumber], [a].[CreateDate], [a].[CreatedByName], [a].[DPAExpiryDate], [a].[DateOfBirth], [a].[Department], [a].[DoYouHaveAConsumerCreditLicense], [a].[DueDiligenceDate], [a].[Email], [a].[EmailOfMainContact], [a].[EmailSignatureTemplate], [a].[EntraIDCreateDate], [a].[ExternalCrmReference], [a].[ExternalReference], [a].[FCANumber], [a].[FCAStatus], [a].[FailedPasswordAnswerAttemptCount], [a].[FailedPasswordAnswerAttemptWindowStart], [a].[FailedPasswordAttemptCount], [a].[FailedPasswordAttemptWindowStart], [a].[FirstName], [a].[Fte], [a].[ICOExpiryDate], [a].[ICONumber], [a].[IFAConveyancing], [a].[IndividualApprovedDate], [a].[InterminPermissions], [a].[IntroducerRegion], [a].[IsActive], [a].[IsAdmin], [a].[IsChangePassword], [a].[IsDeleted], [a].[IsEmailSignatureManuallyEdited], [a].[IsLockedOut], [a].[IsPrincipleOfTheCompany], [a].[IsTeamManager], [a].[JobTitle], [a].[KnowledgeBank], [a].[LastActivityDate], [a].[LastCallEmailContactDate], [a].[LastFaceToFaceContactDate], [a].[LastLockedDate], [a].[LastLoginDate], [a].[LastName], [a].[LastPasswordChangeDate], [a].[LastUpdatedByName], [a].[LastUpdatedDate], [a].[LeadSource], [a].[ManagementTier], [a].[MarketingSource], [a].[MobileNumber], [a].[MortgageAdviserSignoffDate], [a].[MortgageExpertSignoffDate], [a].[NameOfMainContact], [a].[NationalInsuranceNumber], [a].[Network], [a].[NetworkMembershipNumber], [a].[NextContactDate], [a].[Notes], [a].[OptedOutDate], [a].[PICoverWithConnect], [a].[PasswordAnswerHash], [a].[PasswordHash], [a].[PasswordQuestion], [a].[PasswordSalt], [a].[PaymentMethod], [a].[PermissionBridging ], [a].[PermissionBusinessBuyToLet], [a].[PermissionCommercial], [a].[PermissionConsumerBTL], [a].[PermissionConsumerCredit], [a].[PermissionEquityRelease], [a].[PermissionGeneralInsurance], [a].[PermissionMortgageIntroducer], [a].[PermissionOther ], [a].[PermissionProtection], [a].[PermissionResidential], [a].[PermissionSecondCharges ], [a].[PersonalEmail], [a].[PrivacyAcceptedDate], [a].[ProfilePictureUrl], [a].[ProtectionAdviserSignoffDate], [a].[ProtectionExpertSignoffDate], [a].[ProviderKey], [a].[Qualifications], [a].[SalesArea], [a].[SalesManager], [a].[SetupNotes], [a].[SignatureUrl], [a].[Source], [a].[SourceLegalAndGeneralClub], [a].[SubscriptionId], [a].[TeamManager_AppUserId], [a].[Telephone], [a].[TermsAcceptedDate], [a].[TimeZone], [a].[TotalMonthl"
+"0x3CB07D0D84B6E751","143882","7453","7901","288330","0","2026-12-16 09:15:43.447","2026-12-16 22:03:29.623","dbo.AddWorkdays","SELECT @targetDate = MAX(d.CalendarDate)
+    		FROM
+    		(
+    			SELECT TOP (@workDays) c.CalendarDate
+    			FROM dbo.BusinessCalendar AS c
+    			WHERE c.CalendarDate > @startDateOnly
+    			  AND c.IsWorkingDay = 1
+    			ORDER BY c.CalendarDate ASC
+    		) AS d"
+"0x6427A034FB775699","132","5459","5643","623780","0","2026-12-16 10:01:50.153","2026-12-16 20:31:26.357",,"SELECT [u].[Id], [u].[ApplicationId], [u].[ChecklistItemId], [u].[ClubRouteCaseId], [u].[CompanyId], [u].[CreateDate], [u].[CreatedByName], [u].[DIPId], [u].[DocumentFolderId], [u].[EnquiryId], [u].[ExternalReference], [u].[FileBytes], [u].[FileLocation], [u].[InsuranceId], [u].[IsDeleted], [u].[LastRecoveryAttemptAtUtc], [u].[LastUpdatedByName], [u].[LastUpdatedDate], [u].[NetworkId], [u].[NotificationId], [u].[OriginalFilename], [u].[RecoveryAttemptCount], [u].[ScanProvider], [u].[ScanResultDetails], [u].[ScanStatus], [u].[ScannedAtUtc], [u].[SubscriptionId], [u].[UploadDate], [u].[UploadedToLender], [u].[UserDetailsId]
+FROM [UploadedFile] AS [u]
+LEFT JOIN [DIP] AS [d] ON [u].[DIPId] = [d].[Id]
+LEFT JOIN [Application] AS [a] ON [u].[ApplicationId] = [a].[Id]
+WHERE [u].[SubscriptionId] = @__subscriptionId_0 AND [u].[IsDeleted] = CAST(0 AS bit) AND ([d].[CaseId] = @__caseId_1 OR [a].[CaseId] = @__caseId_1)"
+"0x1FD8195B483CB7F7","2","5044","30222","316794","17217","2026-12-16 17:40:23.417","2026-12-16 18:30:15.787",,"SELECT @o, v.ColId, COUNT_BIG(*), COUNT(v.Len), MAX(v.Len), MAX(v.NonAscii)FROM [dbo].[APIResponseBodies] AS tCROSS APPLY (VALUES (1, DATALENGTH(t.[Id]), 0), (2, DATALENGTH(t.[CaseId]), 0), (3, DATALENGTH(t.[AppUserId]), 0), (4, DATALENGTH(t.[RequestType]), 0), (5, DATALENGTH(t.[ResponseBody]), CASE WHEN t.[ResponseBody] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (6, DATALENGTH(t.[SubscriptionId]), 0), (7, DATALENGTH(t.[LastUpdatedByName]), CASE WHEN t.[LastUpdatedByName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (8, DATALENGTH(t.[CreatedByName]), CASE WHEN t.[CreatedByName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (9, DATALENGTH(t.[CreateDate]), 0), (10, DATALENGTH(t.[LastUpdatedDate]), 0), (11, DATALENGTH(t.[ExternalReference]), CASE WHEN t.[ExternalReference] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (12, DATALENGTH(t.[WasSuccess]), 0)) AS v(ColId, Len, NonAscii)GROUP BY v.ColId"
+"0x59DE4B50ACBFB710","2","4561","5008","65084","28809","2026-12-16 17:39:40.473","2026-12-16 18:29:52.890",,"SELECT @o, v.ColId, COUNT_BIG(*), COUNT(v.Len), MAX(v.Len), MAX(v.NonAscii)FROM [dbo].[SuitabilityAnswers] AS tCROSS APPLY (VALUES (1, DATALENGTH(t.[Id]), 0), (2, DATALENGTH(t.[Question]), CASE WHEN t.[Question] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (3, DATALENGTH(t.[Answer]), CASE WHEN t.[Answer] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (4, DATALENGTH(t.[ApplicationID]), 0), (5, DATALENGTH(t.[DipID]), 0), (8, DATALENGTH(t.[SubscriptionId]), 0), (9, DATALENGTH(t.[LastUpdatedByName]), CASE WHEN t.[LastUpdatedByName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (10, DATALENGTH(t.[CreatedByName]), CASE WHEN t.[CreatedByName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (11, DATALENGTH(t.[CreateDate]), 0), (12, DATALENGTH(t.[LastUpdatedDate]), 0), (13, DATALENGTH(t.[IsChosen]), 0), (15, DATALENGTH(t.[PredefinedAnswerID]), 0), (16, DATALENGTH(t.[SuitabilityPredefinedSegmentsID]), 0), (17, DATALENGTH(t.[InsuranceID]), 0), (18, DATALENGTH(t.[InsurancePolicyID]), 0)) AS v(ColId, Len, NonAscii)GROUP BY v.ColId"
+"0x4C42570BFBA84C07","387","3858","4042","647073","0","2026-12-16 09:16:09.647","2026-12-16 10:50:48.660",,"SELECT COALESCE([u].[TaskPriority], 0) AS [TaskPriority], CASE
+    WHEN [a].[AppUserId] IS NOT NULL THEN [a].[Username]
+    ELSE N'System'
+END AS [Creator], CASE
+    WHEN [p].[Id] IS NOT NULL THEN [p].[Name]
+    ELSE [u].[Comments]
+END AS [Comments], [u].[Id], [u].[TaskPriority] AS [Priority], [c].[CaseType], [c].[Id] AS [CaseId]
+FROM [UserTask] AS [u]
+INNER JOIN [CaseSearch] AS [c] ON [u].[CaseId] = [c].[Id]
+LEFT JOIN [AppUser] AS [a] ON [u].[CreatorId] = [a].[AppUserId]
+LEFT JOIN [ProcessStageTask] AS [p] ON [u].[ProcessStageTaskId] = [p].[Id]
+LEFT JOIN [DIP] AS [d] ON [u].[CaseId] = [d].[CaseId]
+LEFT JOIN [Application] AS [a0] ON [u].[CaseId] = [a0].[CaseId]
+LEFT JOIN [Insurance] AS [i] ON [u].[CaseId] = [i].[CaseId]
+LEFT JOIN [Enquiry] AS [e] ON [u].[CaseId] = [e].[CaseId]
+LEFT JOIN [ClubRouteCase] AS [c0] ON [u].[CaseId] = [c0].[CaseId]
+LEFT JOIN [ProcessStageTask] AS [p0] ON [u].[ProcessStageTaskId] = [p0].[Id]
+WHERE [u].[SubscriptionId] = @__subscriptionId_0 AND [u].[AssignedTo] = @__userId_1 AND [u].[CompleteDate] IS NULL AND CASE
+    WHEN [u].[ManualDueDate] IS NOT NULL THEN CASE
+        WHEN [u].[ManualDueDate] < @__today_2 OR ([u].[ManualDueDate] = @__today_2 AND COALESCE([u].[DueAtTime], '00:00:00') <= @__timeOfDay_3) THEN CAST(1 AS bit)
+        ELSE CAST(0 AS bit)
+    END
+    WHEN @__utcNow_4 >= CASE
+        WHEN [u].[CreateDate] IS NOT NULL THEN CASE
+            WHEN [u].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [u].[DueDateInDays])
+            WHEN [p0].[Id] IS NOT NULL AND [p0].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [p0].[DueDateInDays])
+            ELSE [u].[CreateDate]
+        END
+        ELSE [u].[CreateDate]
+    END THEN CAST(1 AS bit)
+    ELSE CAST(0 AS bit)
+END = CAST(1 AS bit)
+ORDER BY [u].[TaskPriority] DESC, CASE
+    WHEN [u].[ManualDueDate] IS NOT NULL THEN [u].[ManualDueDate]
+    WHEN [u].[CreateDate] IS NOT NULL THEN CASE
+        WHEN [u].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [u].[DueDateInDays])
+        WHEN [p0].[Id] IS NOT NULL AND [p0].[DueDateInDays] IS NOT NULL THEN [dbo].[AddWorkdays](CONVERT(date, [u].[CreateDate]), [p0].[DueDateInDays])
+        ELSE [u].[CreateDate]
+    END
+    ELSE [u].[CreateDate]
+END
+OFFSET @__p_5 ROWS FETCH NEXT @__p_6 ROWS ONLY"
+"0x4275DAB6703CCF75","2","3725","6041","82437","1358","2026-12-16 17:40:17.613","2026-12-16 18:30:12.677",,"SELECT @o, v.ColId, COUNT_BIG(*), COUNT(v.Len), MAX(v.Len), MAX(v.NonAscii)FROM [dbo].[CaseActivity] AS tCROSS APPLY (VALUES (1, DATALENGTH(t.[Id]), 0), (2, DATALENGTH(t.[CaseId]), 0), (3, DATALENGTH(t.[Type]), 0), (4, DATALENGTH(t.[TaskId]), 0), (5, DATALENGTH(t.[ActivityDate]), 0), (6, DATALENGTH(t.[AppUserId]), 0), (7, DATALENGTH(t.[Information]), CASE WHEN t.[Information] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (8, DATALENGTH(t.[BrokerVisible]), 0), (9, DATALENGTH(t.[SubscriptionId]), 0), (10, DATALENGTH(t.[LastUpdatedByName]), CASE WHEN t.[LastUpdatedByName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (11, DATALENGTH(t.[CreatedByName]), CASE WHEN t.[CreatedByName] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (12, DATALENGTH(t.[CreateDate]), 0), (13, DATALENGTH(t.[LastUpdatedDate]), 0), (14, DATALENGTH(t.[ExternalReference]), CASE WHEN t.[ExternalReference] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (15, DATALENGTH(t.[CaseActivityLogType]), 0), (16, DATALENGTH(t.[Category]), CASE WHEN t.[Category] COLLATE Latin1_General_BIN2 LIKE N'%[^ -~]%' THEN 1 ELSE 0 END), (17, DATALENGTH(t.[ProcessStageId]), 0), (18, DATALENGTH(t.[ClientVisible]), 0), (19, DATALENGTH(t.[UploadedFileId]), 0)) AS v(ColId, Len, NonAscii)GROUP BY v.ColId"
+"0xA74DDF655DF2AA87","2","3693","3770","677240","0","2026-12-16 17:40:54.457","2026-12-16 18:30:20.420",,"WITH tally AS (SELECT TOP (140) n = ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_objects),
+    src AS (
+        SELECT Kind = 'table', o.FullName, ObjectName = o.TableName, Name = o.TableName FROM #Obj o
+        UNION ALL
+        SELECT 'column', o.FullName + N'.' + QUOTENAME(c.ColumnName), c.ColumnName, c.ColumnName
+        FROM #Col c JOIN #Obj o ON o.object_id = c.object_id
+        WHERE c.is_computed = 0
+    ),
+    spaced AS (
+        SELECT s.Kind, s.FullName, s.ObjectName,
+               Normalised = STRING_AGG(CAST(
+                   CASE WHEN t.n > 1
+                         AND SUBSTRING(s.Name, t.n, 1) COLLATE Latin1_General_BIN2 BETWEEN 'A' AND 'Z'
+                         AND SUBSTRING(s.Name, t.n - 1, 1) COLLATE Latin1_General_BIN2 BETWEEN 'a' AND 'z'
+                        THEN N'_' + SUBSTRING(s.Name, t.n, 1)
+                        ELSE SUBSTRING(s.Name, t.n, 1) END AS nvarchar(max)), N'')
+                   WITHIN GROUP (ORDER BY t.n)
+        FROM src s
+        JOIN tally t ON t.n <= LEN(s.Name)
+        GROUP BY s.Kind, s.FullName, s.ObjectName, s.Name
+    )
+    INSERT #Token (Kind, FullName, ObjectName, Token)
+    SELECT sp.Kind, sp.FullName, sp.ObjectName, LOWER(v.value)
+    FROM spaced sp
+    CROSS APPLY STRING_SPLIT(sp.Normalised, N'_') v
+    WHERE LEN(v.value) >= 5"
+"0x0E123D8B1F6E0020","94904","3659","3684","284712","0","2026-12-16 09:15:47.180","2026-12-17 00:05:54.367",,"SELECT TOP(1) [u].[Id], [u].[AllocationCallReminderCycleId], [u].[AssignedTo], [u].[CallAttempts], [u].[CaseId], [u].[CaseToWorkflowLookupId], [u].[Comments], [u].[CompleteDate], [u].[CreateDate], [u].[CreatedByName], [u].[CreatorId], [u].[DueAtTime], [u].[DueDateInDays], [u].[ExternalReference], [u].[LastUpdatedByName], [u].[LastUpdatedDate], [u].[ManualDueDate], [u].[OptionalTaskName], [u].[ProcessStageTaskId], [u].[ReminderReferenceDate], [u].[RescheduleByMortgageStageOption], [u].[SelectedApplicantsCsv], [u].[SelectedPoliciesCsv], [u].[SelectedPolicyId], [u].[StartDate], [u].[SubscriptionId], [u].[TaskPriority], [u].[TaskType], [u].[TermsExpiryDate]
+FROM [UserTask] AS [u]
+WHERE [u].[Id] = @__p_0"
+"0x26051BEF1296C2A8","73474","3536","3560","146950","0","2026-12-16 09:19:10.403","2026-12-17 00:07:40.823",,"SELECT TOP(2) [s].[Id], [s].[ContactEmail], [s].[ContactNumber], [s].[CreateDate], [s].[CreatedById], [s].[CreatedByName], [s].[Creator_AppUserId], [s].[Description], [s].[ExpiryDate], [s].[ExternalReference], [s].[FaviconUri], [s].[Hostname], [s].[IsMaster], [s].[LastUpdatedByName], [s].[LastUpdatedDate], [s].[MainLogoUri], [s].[Name], [s].[NumberOfSeats], [s].[PrimaryColor], [s].[SecondaryColor], [s].[SubscriptionId], [s].[TopBackgroundColor], [s].[TopIconColor]
+FROM [Subscriptions] AS [s]
+WHERE [s].[Hostname] = @__normalizedHostname_0"
+"0x592D592D5DC25D9E","23534","3381","3390","93119","0","2026-12-16 09:15:39.280","2026-12-17 00:06:30.960",,"SELECT [a].[Id], [a].[ARProcFee], [a].[ARProcFeeDate], [a].[AccountantId], [a].[AdditionalBorrowing], [a].[AdditionalDepositAmount], [a].[AdditionalDepositSource], [a].[AdditionalDepositSource_Other], [a].[AdviceLevel], [a].[AdvisorProcFee], [a].[AdvisorProcFeeDate], [a].[AllApplicantsDataPermission], [a].[Annexe], [a].[Applicant1Id], [a].[Applicant2Id], [a].[Applicant3Id], [a].[Applicant4Id], [a].[ApplicationFee], [a].[ApplicationFeeDate], [a].[ApplicationFeeIn], [a].[ApplicationFeeNotes], [a].[ApplicationFeeOut], [a].[ApplicationFeePaymentMethod], [a].[ApplicationNetFee], [a].[ApplicationSubType], [a].[ApplicationType], [a].[ApplicationWorkflowId], [a].[AssociatedCost_Id], [a].[AtomProcFee], [a].[AtomProcFeeDate], [a].[BTLAllApplicantsCurrentLandlords], [a].[BTLAssetsPayingForMortgageSterling], [a].[BTLDSSTenants], [a].[BTLExpectedNetRent], [a].[BTLExpectedRent], [a].[BTLFamilyMenmberPreviouslyLivedInProperty], [a].[BTLFundingPurchase], [a].[BTLInheritedProperty], [a].[BTLLetToFamilyMember_FurtherDetails], [a].[BTLLetToFamilyMenber], [a].[BTLRentSterling], [a].[BTLTenantFamilyRelationship], [a].[Bedrooms], [a].[BorrowerType], [a].[BrokerAddressId], [a].[BrokerCompanyName], [a].[BrokerEmail], [a].[BrokerFee], [a].[BrokerFirstName], [a].[BrokerId], [a].[BrokerLastName], [a].[BrokerMobileNo], [a].[BrokerNetwork], [a].[BrokerPaymentTerms], [a].[BrokerProcFee], [a].[BrokerProcFeeDate], [a].[BrokerTelephone], [a].[CapitalRaisingReason], [a].[CaseCompletedDate], [a].[CaseId], [a].[CaseManagerId], [a].[CaseOfferedDate], [a].[CaseProductID], [a].[CasePromise], [a].[CaseSubmittedDate], [a].[ChargeType], [a].[ClientId], [a].[ClientsNewSituation], [a].[Commercial], [a].[CommercialType], [a].[ComplianceChecklist], [a].[ComplianceRatingComments], [a].[ComplianceRatingScore], [a].[ConsultancyFee], [a].[ConsultancyFeeCharged], [a].[ConsultancyFeeDate], [a].[ConsultancyFeeMethod], [a].[CreateDate], [a].[CreatedByName], [a].[CrmBusinessNumber], [a].[CurentMonthlyPayment], [a].[CurrentInterestRate], [a].[CurrentLenderId], [a].[DAProcFee], [a].[DAProcFeeDate], [a].[DIPAcceptDate], [a].[DateOfPurchase], [a].[DeckAccess], [a].[DepositAmount], [a].[DepositSource], [a].[DepositSource_Other], [a].[ERC], [a].[ERCExpiryDate], [a].[ERCFigure], [a].[EstimatedPropertyValue], [a].[EstimatedValue], [a].[ExLocalAuthority], [a].[ExLocalAuthority_DateOfPurchase], [a].[ExLocalAuthority_DiscountedPrice], [a].[ExpextedCompletionDate], [a].[ExternalReference], [a].[FCANumber], [a].[FCASearchDate], [a].[FCAStatus], [a].[FeeToNetwork], [a].[FeesOverridden], [a].[FileCheckerAnswersRatingComments], [a].[FileCheckerRatingScore], [a].[FinancialSanctionsChecklist], [a].[FlatNumbeOfFloors], [a].[FlatType], [a].[Flats], [a].[FloorNumber], [a].[FoundProperty], [a].[GroundRent], [a].[HadPreviousLenderDip], [a].[HasHealthProblems], [a].[HouseType], [a].[IOAmount], [a].[IncomeStatus], [a].[InternalProcFee], [a].[InternalProcFeeDate], [a].[IntroductionType], [a].[IsApplicationSubTypeManualOverrid"
+"0x944BE0F9B5FA9772","484","3042","3686","310494","0","2026-12-16 11:06:27.897","2026-12-16 22:00:06.697",,"SELECT [s0].[Id1] AS [Id], CASE
+    WHEN [s0].[TaskId0] IS NOT NULL THEN N'Task'
+    ELSE N'Note'
+END AS [Type], CASE
+    WHEN ([s0].[Type] = 170 AND [s0].[Type0] <> 170) OR ([s0].[Type] <> 170 AND [s0].[TaskId0] IS NOT NULL AND [s0].[Id3] IS NULL AND [s0].[CompleteDate1] IS NOT NULL) THEN [s0].[CompleteDate1]
+    ELSE [s0].[ActivityDate0]
+END AS [ActivityDate], CASE
+    WHEN [s0].[TaskId0] IS NOT NULL AND [s0].[Type] <> 170 AND ([s0].[Id3] IS NOT NULL OR [s0].[CompleteDate1] IS NULL) THEN CAST(1 AS bit)
+    ELSE CAST(0 AS bit)
+END AS [ActivityDate_AppendCreated], ~CAST([s0].[Type] ^ 170 AS bit) AS [ActivityDate_AppendCompleted], CASE
+    WHEN [p1].[Id] IS NOT NULL THEN [p1].[Name]
+    ELSE N' '
+END AS [Stage], CASE
+    WHEN [s0].[AppUserId1] IS NOT NULL THEN COALESCE([s0].[Email], N'') + N' - ' + CONVERT(varchar(11), [s0].[Id1])
+    ELSE N'System'
+END AS [User], CASE
+    WHEN [s0].[Type0] = 170 THEN CASE
+        WHEN [s0].[Information0] IS NOT NULL AND CAST(LEN([s0].[Information0]) AS int) > 2000 THEN SUBSTRING([s0].[Information0], 0 + 1, 2000)
+        ELSE [s0].[Information0]
+    END
+    WHEN [s0].[Id3] IS NOT NULL THEN CASE
+        WHEN [s0].[Comments1] IS NOT NULL AND CAST(LEN([s0].[Comments1]) AS int) > 2000 THEN COALESCE([s0].[Name], N'') + N'<br/>' + SUBSTRING([s0].[Comments1], 0 + 1, 2000)
+        ELSE COALESCE([s0].[Name], N'') + N'<br/>' + COALESCE([s0].[Comments1], N'')
+    END
+    WHEN [s0].[Comments1] IS NOT NULL THEN CASE
+        WHEN CAST(LEN([s0].[Comments1]) AS int) > 2000 THEN SUBSTRING([s0].[Comments1], 0 + 1, 2000)
+        ELSE [s0].[Comments1]
+    END
+    WHEN [s0].[Information0] IS NOT NULL AND CAST(LEN([s0].[Information0]) AS int) > 2000 THEN SUBSTRING([s0].[Information0], 0 + 1, 2000)
+    ELSE [s0].[Information0]
+END AS [Information], CASE
+    WHEN [s0].[Type0] = 170 THEN CASE
+        WHEN [s0].[Information0] IS NOT NULL AND CAST(LEN([s0].[Information0]) AS int) > 2000 THEN CAST(1 AS bit)
+        ELSE CAST(0 AS bit)
+    END
+    WHEN [s0].[Comments1] IS NOT NULL THEN CASE
+        WHEN CAST(LEN([s0].[Comments1]) AS int) > 2000 THEN CAST(1 AS bit)
+        ELSE CAST(0 AS bit)
+    END
+    WHEN [s0].[Information0] IS NOT NULL AND CAST(LEN([s0].[Information0]) AS int) > 2000 THEN CAST(1 AS bit)
+    ELSE CAST(0 AS bit)
+END AS [IsInformationTooLong], CASE
+    WHEN [s0].[Id5] IS NOT NULL THEN [s0].[Name1]
+    ELSE N''
+END AS [Workflow], CASE
+    WHEN [s0].[BrokerVisible0] IS NOT NULL THEN [s0].[BrokerVisible0]
+    ELSE CAST(0 AS bit)
+END AS [BrokerVisible], CASE
+    WHEN [s0].[ClientVisible0] IS NOT NULL THEN [s0].[ClientVisible0]
+    ELSE CAST(0 AS bit)
+END AS [ClientVisible], CASE
+    WHEN [s0].[Category0] IS NOT NULL THEN [s0].[Category0]
+    ELSE N'Uncategorised'
+END AS [Category]
+FROM (
+    SELECT [c].[Type], [s].[Id] AS [Id1], [s].[ActivityDate] AS [ActivityDate0], [s].[BrokerVisible] AS [BrokerVisible0], [s].[Category] AS [Category0], [s].[ClientVisible] AS [ClientVisible"
+"0x7940A29E29C1F941","20882","2662","2669","150024","0","2026-12-16 10:56:04.110","2026-12-16 22:03:29.583",,"SELECT CASE
+    WHEN EXISTS (
+        SELECT 1
+        FROM [AppUser] AS [a]
+        WHERE [a].[SubscriptionId] = @__subscriptionId_0 AND [a].[AppUserId] = @__userId_1 AND EXISTS (
+            SELECT 1
+            FROM [AppRoleUser] AS [a0]
+            INNER JOIN [AppRole] AS [a1] ON [a0].[AppRoleId] = [a1].[RoleId]
+            WHERE [a].[AppUserId] = [a0].[AppUserId] AND [a1].[Name] IN (
+                SELECT [n].[value]
+                FROM OPENJSON(@__normalizedRoleNames_2) WITH ([value] varchar(500) '$') AS [n]
+            ))) THEN CAST(1 AS bit)
+    ELSE CAST(0 AS bit)
+END"

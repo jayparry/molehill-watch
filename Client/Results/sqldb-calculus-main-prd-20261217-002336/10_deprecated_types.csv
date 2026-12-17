@@ -1,0 +1,2 @@
+"schema_name","table_name","column_name","type_name"
+"dbo","UploadedImage","ImageData","image"

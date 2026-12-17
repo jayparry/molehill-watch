@@ -1,0 +1,8 @@
+"schema_name","table_name","index_name","is_unique","key_columns","key_bytes","leading_type","nonclustered_indexes"
+"dbo","__EFMigrationsHistory","PK___EFMigrationsHistory","True","MigrationId nvarchar","300","nvarchar","0"
+"dbo","ApiClient","PK_ApiClient","True","Id uniqueidentifier","16","uniqueidentifier","0"
+"dbo","OutboundEmailSendAttempt","PK_OutboundEmailSendAttempt","True","EmailServiceId uniqueidentifier, AttemptId uniqueidentifier","32","uniqueidentifier","0"
+"dbo","OutboundEmailSubmission","PK_OutboundEmailSubmission","True","EmailServiceId uniqueidentifier","16","uniqueidentifier","1"
+"sync","LenderNameMpsMap","PK__LenderNa__45646185EDE9FE1F","True","MpsFullname nvarchar","100","nvarchar","1"
+"sync","ProviderNameMap","PK_ProviderNameMap","True","ProviderType char, MpsFullname nvarchar","101","char","1"
+"sync","SyncState","PK__SyncStat__B5D6FA6BBD97B3B3","True","SyncName nvarchar","200","nvarchar","0"

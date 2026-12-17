@@ -1,0 +1,6 @@
+Server: sql-live-calculus-landc-prd-uks.database.windows.net
+Database: sqldb-calculus-main-prd
+Auth: Token
+Days: 7
+Started: 2026-12-17 00:23:36Z
+Scripts: 01-Environment.sql, 02-Resource-Usage.sql, 02b-Resource-History-master.sql, 03-Waits.sql, 04-Query-Store.sql, 05-Indexes.sql, 06-Fragmentation.sql, 07-Statistics.sql, 08-Plan-Warnings.sql, 09-Activity-Snapshot.sql, 10-Schema-Checks.sql

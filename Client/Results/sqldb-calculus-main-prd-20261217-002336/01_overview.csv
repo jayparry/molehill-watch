@@ -1,0 +1,5 @@
+"collected_utc","server_name","database_name","engine_edition","product_version","edition","service_objective","max_size_mb","updateability","version_text"
+"2026-12-17 00:23:36.954","sql-live-calculus-landc-prd-uks","sqldb-calculus-main-prd","5","12.0.2000.8","Hyperscale","HS_Gen5_2","0","READ_WRITE","Microsoft SQL Azure (RTM) - 12.0.2000.8 
+	Dec  5 2026 07:51:48 
+	Copyright (C) 2026 Microsoft Corporation
+"

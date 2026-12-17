@@ -1,0 +1,8 @@
+"schema_name","table_name","has_clustered_index","has_primary_key","row_count"
+"dbo","PlaceHolders","0","0","1598"
+"dbo","AppRoleProfile_NavigationRemoval_Backup","0","0","67"
+"sync","Lender_Staging","0","0","0"
+"sync","ProviderGateway_Staging","0","0","0"
+"sync","Provider_Staging","0","0","0"
+"sync","ProviderLoginDefinition_Staging","0","0","0"
+"sync","ProviderLoginValue_Staging","0","0","0"

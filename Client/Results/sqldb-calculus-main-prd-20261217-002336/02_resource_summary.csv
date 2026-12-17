@@ -1,0 +1,2 @@
+"samples","from_utc","to_utc","cpu_avg","cpu_max","cpu_samples_over_80","data_io_avg","data_io_max","data_io_samples_over_80","log_write_avg","log_write_max","log_write_samples_over_80","memory_avg","memory_max","workers_max","sessions_max","instance_cpu_avg","instance_cpu_max","instance_memory_max","dtu_limit","cpu_limit"
+"256","2026-12-16 23:19:38.820","2026-12-17 00:23:30.120","0.9","79.54","0","0.0","0.00","0","0.0","0.02","0","27.1","27.07","4.00","0.07","2.4","40.93","68.65",,"2.00"

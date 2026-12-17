@@ -1,0 +1,3 @@
+Warning: Null value is eliminated by an aggregate or other SET operation.
+Warning: Null value is eliminated by an aggregate or other SET operation.
+Warning: The join order has been enforced because a local join hint is used.
